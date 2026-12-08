@@ -1,0 +1,567 @@
+//! wgpu rendering: one opaque, textureless pipeline shared by the offline
+//! readback smoke test and the optional interactive window.
+//!
+//! The pipeline draws [`Mesh`] geometry with a single view-projection uniform,
+//! back-face culling, and a depth buffer. Nothing here knows about windows,
+//! event loops, or file output: [`render_offscreen`] renders into a texture and
+//! hands the pixels back, and [`Renderer::draw`] draws into whatever view a
+//! caller supplies.
+
+use anyhow::{Context, Result, bail};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use wgpu::util::DeviceExt as _;
+
+use crate::mesh::{Mesh, Vertex};
+
+/// Color format used for offline renders and as the preferred surface format.
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// Depth format; every target must supply a matching depth attachment.
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Clear color: a dark blue that no scene color can be mistaken for.
+pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.035,
+    g: 0.05,
+    b: 0.09,
+    a: 1.0,
+};
+
+/// Rendering backend this slice targets (Metal on macOS arm64).
+pub const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
+
+const SHADER: &str = include_str!("shaders/chunk.wgsl");
+
+/// Creates a wgpu instance restricted to [`BACKENDS`].
+pub fn create_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: BACKENDS,
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: Default::default(),
+        backend_options: Default::default(),
+        display: None,
+    })
+}
+
+/// An adapter plus the device and queue created from it.
+pub struct Gpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    /// Kept so callers can query surface capabilities for presentation.
+    pub adapter: wgpu::Adapter,
+    pub adapter_info: wgpu::AdapterInfo,
+}
+
+impl Gpu {
+    /// Picks an adapter (optionally one that can present to `surface`) and opens
+    /// a device with default limits and no optional features.
+    pub async fn init(
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<Self> {
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface,
+                apply_limit_buckets: false,
+            })
+            .await
+            .context("no wgpu adapter available for the Metal backend")?;
+        let adapter_info = adapter.get_info();
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("lithicraft-smoke"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            })
+            .await
+            .context("failed to create a wgpu device")?;
+        Ok(Self {
+            device,
+            queue,
+            adapter,
+            adapter_info,
+        })
+    }
+}
+
+/// View-projection matrix, uploaded once per frame.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+/// A perspective camera looking at the smoke scene.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_y_degrees: f32,
+    pub z_near: f32,
+    pub z_far: f32,
+}
+
+impl Camera {
+    /// The default three-quarter view of the 32x32 world with the marker in
+    /// front of the slabs.
+    pub fn smoke() -> Self {
+        Self {
+            eye: Vec3::new(37.0, 23.0, 43.5),
+            target: Vec3::new(17.0, 3.5, 17.0),
+            up: Vec3::Y,
+            fov_y_degrees: 42.0,
+            z_near: 0.1,
+            z_far: 300.0,
+        }
+    }
+
+    /// Right-handed view-projection with a 0..1 depth range (wgpu convention).
+    pub fn view_proj(&self, aspect_ratio: f32) -> [[f32; 4]; 4] {
+        let projection = Mat4::perspective_rh(
+            self.fov_y_degrees.to_radians(),
+            aspect_ratio.max(1e-3),
+            self.z_near,
+            self.z_far,
+        );
+        let view = Mat4::look_at_rh(self.eye, self.target, self.up);
+        (projection * view).to_cols_array_2d()
+    }
+}
+
+/// Depth attachment sized to the current target.
+struct DepthTarget {
+    width: u32,
+    height: u32,
+    view: wgpu::TextureView,
+}
+
+/// Everything needed to draw the mesh into a single color target.
+pub struct Renderer {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniforms: wgpu::Buffer,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    depth: Option<DepthTarget>,
+}
+
+impl Renderer {
+    pub fn new(
+        gpu: &Gpu,
+        target_format: wgpu::TextureFormat,
+        mesh: &Mesh,
+        view_proj: [[f32; 4]; 4],
+    ) -> Self {
+        let device = &gpu.device;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("chunk-shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("camera-layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("camera-uniforms"),
+            contents: bytemuck::bytes_of(&Uniforms { view_proj }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("camera-bind-group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("chunk-pipeline-layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 24,
+                    shader_location: 2,
+                },
+            ],
+        };
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("chunk-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("chunk-vertices"),
+            contents: bytemuck::cast_slice(&mesh.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("chunk-indices"),
+            contents: bytemuck::cast_slice(&mesh.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        Self {
+            pipeline,
+            bind_group,
+            uniforms,
+            vertex_buffer,
+            index_buffer,
+            index_count: mesh.indices.len() as u32,
+            depth: None,
+        }
+    }
+
+    /// Replaces the camera matrix; call once per frame, before [`Self::draw`].
+    pub fn set_view_proj(&self, queue: &wgpu::Queue, view_proj: [[f32; 4]; 4]) {
+        queue.write_buffer(
+            &self.uniforms,
+            0,
+            bytemuck::bytes_of(&Uniforms { view_proj }),
+        );
+    }
+
+    fn ensure_depth(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> &wgpu::TextureView {
+        let stale = match &self.depth {
+            Some(depth) => depth.width != width || depth.height != height,
+            None => true,
+        };
+        if stale {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("depth"),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.depth = Some(DepthTarget {
+                width,
+                height,
+                view,
+            });
+        }
+        &self
+            .depth
+            .as_ref()
+            .expect("depth target was just created")
+            .view
+    }
+
+    /// Records one full clear-and-draw pass into `view`.
+    pub fn draw(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+    ) {
+        let depth_view = self.ensure_depth(&gpu.device, width, height);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("chunk-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
+
+/// A rendered frame in memory, tightly packed RGBA8 (sRGB encoded).
+pub struct OffscreenImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl OffscreenImage {
+    /// RGB triple of one pixel, row-major from the top-left corner.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * self.width + x) * 4) as usize;
+        [
+            self.rgba[offset],
+            self.rgba[offset + 1],
+            self.rgba[offset + 2],
+            self.rgba[offset + 3],
+        ]
+    }
+}
+
+/// Rounds `value` up to the next multiple of `alignment`.
+pub fn align_to(value: u32, alignment: u32) -> u32 {
+    debug_assert!(alignment.is_power_of_two());
+    value.div_ceil(alignment) * alignment
+}
+
+/// Renders the mesh into an offscreen texture and reads the pixels back.
+///
+/// This needs no window, surface, or event loop, so it works over SSH and in
+/// tests as long as a Metal adapter is present.
+pub fn render_offscreen(
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    width: u32,
+    height: u32,
+) -> Result<OffscreenImage> {
+    if width == 0 || height == 0 {
+        bail!("offscreen size must be non-zero, got {width}x{height}");
+    }
+
+    let device = &gpu.device;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("offscreen-color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COLOR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let padded_bytes_per_row = align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("offscreen-readback"),
+        size: padded_bytes_per_row as u64 * height as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("offscreen-encoder"),
+    });
+    renderer.draw(gpu, &mut encoder, &view, width, height);
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bytes_per_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue.submit(Some(encoder.finish()));
+
+    let slice = readback.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        })
+        .context("waiting for the readback buffer")?;
+    receiver
+        .recv()
+        .context("readback callback was dropped")?
+        .context("mapping the readback buffer")?;
+
+    let mapped = slice
+        .get_mapped_range()
+        .context("reading the mapped range")?;
+    let row_bytes = (width * 4) as usize;
+    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height as usize {
+        let start = row * padded_bytes_per_row as usize;
+        rgba.extend_from_slice(&mapped[start..start + row_bytes]);
+    }
+    drop(mapped);
+    readback.unmap();
+
+    Ok(OffscreenImage {
+        width,
+        height,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{CHUNKS, MARKER_CUBE_SIZE, MARKER_POLE_HEIGHT, MARKER_XZ, marker_foot_y};
+
+    fn project(view_proj: &[[f32; 4]; 4], point: Vec3) -> [f32; 4] {
+        let matrix = Mat4::from_cols_array_2d(view_proj);
+        let clip = matrix * point.extend(1.0);
+        clip.to_array()
+    }
+
+    fn assert_on_screen(view_proj: &[[f32; 4]; 4], point: Vec3, what: &str) {
+        let [x, y, z, w] = project(view_proj, point);
+        assert!(w > 0.0, "{what} behind the camera (w = {w})");
+        let ndc = [x / w, y / w, z / w];
+        for (axis, value) in ndc.iter().enumerate() {
+            assert!(
+                (-1.0..=1.0).contains(value),
+                "{what} outside the view frustum on axis {axis}: {value}"
+            );
+        }
+        assert!(
+            (0.0..=1.0).contains(&ndc[2]),
+            "{what} outside the depth range: {}",
+            ndc[2]
+        );
+    }
+
+    #[test]
+    fn camera_frames_every_slab_and_the_marker() {
+        let view_proj = Camera::smoke().view_proj(16.0 / 9.0);
+        for chunk in &CHUNKS {
+            let [x, z] = chunk.center_xz();
+            assert_on_screen(&view_proj, Vec3::new(x, chunk.top_y, z), "slab center");
+        }
+        let cube_center = Vec3::new(
+            MARKER_XZ[0],
+            marker_foot_y() + MARKER_POLE_HEIGHT + MARKER_CUBE_SIZE * 0.5,
+            MARKER_XZ[1],
+        );
+        assert_on_screen(&view_proj, cube_center, "marker cube");
+    }
+
+    #[test]
+    fn camera_projects_nearer_geometry_in_front() {
+        let view_proj = Camera::smoke().view_proj(16.0 / 9.0);
+        let near = Vec3::new(
+            MARKER_XZ[0],
+            marker_foot_y() + MARKER_POLE_HEIGHT,
+            MARKER_XZ[1],
+        );
+        let far = Vec3::new(0.0, 0.0, 0.0);
+        let near_depth = project(&view_proj, near)[2] / project(&view_proj, near)[3];
+        let far_depth = project(&view_proj, far)[2] / project(&view_proj, far)[3];
+        assert!(near_depth < far_depth, "depth ordering is inverted");
+    }
+
+    #[test]
+    fn row_alignment_matches_the_webgpu_copy_rule() {
+        assert_eq!(align_to(4, 256), 256);
+        assert_eq!(align_to(256, 256), 256);
+        assert_eq!(align_to(257, 256), 512);
+        assert_eq!(align_to(960 * 4, 256), 3840);
+    }
+}
