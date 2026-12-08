@@ -50,6 +50,20 @@
 //! down as numbers, and a test proves the first **R** at that pose empties the
 //! marker cell. Respawns still use the hill's own spawn.
 //!
+//! # Limits and exit status
+//!
+//! The window surface is only ever configured at an extent the adapter accepts:
+//! [`ExtentGate`] checks the device's `max_texture_dimension_2d` and this
+//! example's own pixel budget before every `configure`, including the first one
+//! and the replay after a stale (`Lost`/`Outdated`) surface, so a refused extent
+//! is never resurrected by a surface error. A `--size` that cannot be drawn is an
+//! error before anything is configured; a resize that cannot be configured is
+//! refused, the last accepted extent stays, and a later resize that fits
+//! reconfigures. `--frames N` keeps its cap on redraws so a run with no desktop
+//! still terminates, but a capped run that never presented a frame exits nonzero,
+//! as does any window or draw failure: the event loop reports success when it
+//! exits, so the run carries its own failure out to the exit status.
+//!
 //! # What this is not
 //!
 //! No placement, no block registry, no undo stack, no saved world and no
@@ -147,6 +161,13 @@ const HIGHLIGHT_OFFSET: f32 = 0.02;
 
 /// The player box every check in this example uses.
 const PLAYER: PlayerBox = PlayerBox::DEFAULT;
+
+/// The largest window surface this example will configure, in pixels.
+///
+/// A 6K panel is 6016x3384 = 20.4 Mpx and fits; 8K (7680x4320 = 33.2 Mpx) and
+/// the absurd extents a mistyped `--size` or a confused compositor can ask for do
+/// not. The device's own `max_texture_dimension_2d` still applies on top of this.
+const MAX_SURFACE_PIXELS: u64 = 24_000_000;
 
 // One frame of walking and one frame of falling each have to fit the bounded
 // step their helper allows, so neither call can silently shorten a frame.
@@ -797,7 +818,8 @@ pub struct Options {
     /// Handle at most this many redraws, then exit; `0` keeps the window open.
     ///
     /// A run whose window is occluded, or whose session has no desktop, still
-    /// terminates: the count is redraws handled, not frames presented.
+    /// terminates: the count is redraws handled, not frames presented. Such a run
+    /// exits nonzero rather than passing for a run that drew — see [`FrameLimit`].
     pub frames: u32,
     /// Offscreen capture size in pixels.
     pub size: (u32, u32),
@@ -965,6 +987,183 @@ fn beside(path: &Path, label: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Why a surface extent cannot be configured.
+///
+/// Checked before every `configure`, so an extent the device would reject never
+/// reaches it: the window keeps the last extent that was accepted instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtentRejection {
+    /// A zero width or height: nothing can be drawn into it.
+    Empty,
+    /// Wider than the device's `max_texture_dimension_2d`.
+    TooWide { width: u32, max: u32 },
+    /// Taller than the device's `max_texture_dimension_2d`.
+    TooTall { height: u32, max: u32 },
+    /// More pixels than [`MAX_SURFACE_PIXELS`].
+    TooManyPixels { pixels: u64, budget: u64 },
+}
+
+impl ExtentRejection {
+    /// One sentence naming the limit that was hit.
+    pub fn describe(&self) -> String {
+        match *self {
+            Self::Empty => "a surface needs a nonzero width and height".to_string(),
+            Self::TooWide { width, max } => {
+                format!("a width of {width} px is past this device's {max} px texture limit")
+            }
+            Self::TooTall { height, max } => {
+                format!("a height of {height} px is past this device's {max} px texture limit")
+            }
+            Self::TooManyPixels { pixels, budget } => {
+                format!("{pixels} px is past this example's {budget} px surface budget")
+            }
+        }
+    }
+}
+
+/// What a resize request does to the extent the surface is configured at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeDecision {
+    /// Configure this accepted extent.
+    Accept { width: u32, height: u32 },
+    /// The request names the extent already configured; nothing to do.
+    Unchanged,
+    /// The request is past a limit; the last accepted extent stays configured.
+    Refuse(ExtentRejection),
+}
+
+/// The limits a window surface extent has to respect before it is configured.
+///
+/// Everything the window does with an extent — the initial size, every resize,
+/// and the replay after a `Lost` or `Outdated` surface — goes through this gate,
+/// so the surface is only ever configured at a size the device accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtentGate {
+    /// The device's `max_texture_dimension_2d`.
+    max_side: u32,
+    /// This example's own budget, in pixels.
+    max_pixels: u64,
+}
+
+impl ExtentGate {
+    /// A gate built from the device limits, capped by [`MAX_SURFACE_PIXELS`].
+    pub fn new(limits: &wgpu::Limits) -> Self {
+        Self {
+            max_side: limits.max_texture_dimension_2d,
+            max_pixels: MAX_SURFACE_PIXELS,
+        }
+    }
+
+    /// The gate for an initialized device.
+    fn for_device(device: &wgpu::Device) -> Self {
+        Self::new(&device.limits())
+    }
+
+    /// The widest extent the device accepts, in pixels.
+    pub fn max_side(&self) -> u32 {
+        self.max_side
+    }
+
+    /// `Ok` when `width`x`height` may be configured, otherwise the limit it hit.
+    pub fn check(&self, width: u32, height: u32) -> std::result::Result<(), ExtentRejection> {
+        if width == 0 || height == 0 {
+            return Err(ExtentRejection::Empty);
+        }
+        if width > self.max_side {
+            return Err(ExtentRejection::TooWide {
+                width,
+                max: self.max_side,
+            });
+        }
+        if height > self.max_side {
+            return Err(ExtentRejection::TooTall {
+                height,
+                max: self.max_side,
+            });
+        }
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > self.max_pixels {
+            return Err(ExtentRejection::TooManyPixels {
+                pixels,
+                budget: self.max_pixels,
+            });
+        }
+        Ok(())
+    }
+
+    /// What a resize to `requested` does to the currently configured `current`.
+    pub fn resize(&self, current: (u32, u32), requested: (u32, u32)) -> ResizeDecision {
+        match self.check(requested.0, requested.1) {
+            Err(why) => ResizeDecision::Refuse(why),
+            Ok(()) if requested == current => ResizeDecision::Unchanged,
+            Ok(()) => ResizeDecision::Accept {
+                width: requested.0,
+                height: requested.1,
+            },
+        }
+    }
+
+    /// The extent a requested `--size` names, or why it cannot be drawn.
+    ///
+    /// Checked before the window is configured, so a run that asked for an extent
+    /// the device cannot draw fails with the limit and the way out instead of
+    /// playing at whatever size the compositor clamped the window to.
+    pub fn requested(&self, size: (u32, u32)) -> Result<(u32, u32)> {
+        match self.check(size.0, size.1) {
+            Ok(()) => Ok(size),
+            Err(why) => anyhow::bail!(
+                "--size {}x{} cannot be used: {}; pass a smaller --size WxH",
+                size.0,
+                size.1,
+                why.describe()
+            ),
+        }
+    }
+
+    /// The extent the window's surface starts at, or why it cannot start.
+    ///
+    /// A window that reports no size yet is configured at 1x1 rather than
+    /// skipped; anything past a limit is an error naming the limit.
+    pub fn initial(&self, size: (u32, u32)) -> Result<(u32, u32)> {
+        let (width, height) = (size.0.max(1), size.1.max(1));
+        match self.check(width, height) {
+            Ok(()) => Ok((width, height)),
+            Err(why) => anyhow::bail!(
+                "the window is {width}x{height}, which cannot be configured: {}; a smaller window is \
+                 drawn again",
+                why.describe()
+            ),
+        }
+    }
+}
+
+/// What a `--frames` run does after a redraw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameLimit {
+    /// No cap (an interactive run), or the cap is not reached yet.
+    Running,
+    /// The cap is reached and frames reached the screen: a clean stop.
+    Reached,
+    /// The cap is reached with nothing ever presented: fail closed.
+    ReachedWithoutFrame,
+}
+
+/// Whether a `--frames` run may keep going, stop, or has to stop as a failure.
+///
+/// `0` is an interactive run with no cap. A capped run that never presented a
+/// frame — an occluded window, or a session with no desktop — is a failure, not a
+/// quiet success: the redraw cap exists so such a run terminates, not so it can
+/// pass for a run that drew something.
+pub fn frame_limit(frames: u32, ticks: u32, presented: u32) -> FrameLimit {
+    if frames == 0 || ticks < frames {
+        FrameLimit::Running
+    } else if presented == 0 {
+        FrameLimit::ReachedWithoutFrame
+    } else {
+        FrameLimit::Reached
+    }
+}
+
 /// Opens the window and plays until it is closed (or `--frames` frames ran).
 fn run_window(options: Options) -> Result<()> {
     let play = Play::new()?;
@@ -980,10 +1179,17 @@ fn run_window(options: Options) -> Result<()> {
         last_frame: Instant::now(),
         ticks: 0,
         presented: 0,
+        failure: None,
     };
     event_loop
         .run_app(&mut app)
-        .context("running the event loop")
+        .context("running the event loop")?;
+    // A window or draw failure ends the loop through `event_loop.exit`, which
+    // reports success; the failure the run recorded decides the exit status.
+    match app.failure.take() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Everything that only exists while the window does.
@@ -991,6 +1197,11 @@ struct WindowState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// The extent gate every `configure` of this surface goes through.
+    gate: ExtentGate,
+    /// The last resize this window refused, so a drag past a limit explains
+    /// itself once instead of on every resize event.
+    refused: Option<(u32, u32)>,
     gpu: Gpu,
     renderer: Renderer,
     /// The mesh key the renderer currently holds.
@@ -998,20 +1209,31 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new(instance: &wgpu::Instance, window: Arc<Window>, play: &Play) -> Result<Self> {
+    fn new(
+        instance: &wgpu::Instance,
+        window: Arc<Window>,
+        play: &Play,
+        requested: (u32, u32),
+    ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
             .context("creating the window surface")?;
         let gpu = pollster::block_on(Gpu::init(instance, Some(&surface)))?;
         let capabilities = surface.get_capabilities(&gpu.adapter);
         let format = preferred_format(&capabilities);
+        // The starting extent is gated before the first `configure`: a window
+        // that cannot be drawn at the size it was asked for fails here, with the
+        // limit and the way out, instead of panicking inside wgpu.
+        let gate = ExtentGate::for_device(&gpu.device);
+        gate.requested(requested)?;
         let size = window.inner_size();
+        let (width, height) = gate.initial((size.width, size.height))?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width,
+            height,
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: vec![],
@@ -1029,22 +1251,52 @@ impl WindowState {
             window,
             surface,
             config,
+            gate,
+            refused: None,
             gpu,
             renderer,
             uploaded: Some(play.mesh_key()),
         })
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) {
-        if size.width == 0 || size.height == 0 {
-            return;
+    /// Applies a resize only when the gate accepts it.
+    ///
+    /// A refused resize leaves `config` — and therefore the surface and the
+    /// replay after a stale surface — at the last accepted extent, and a later
+    /// resize that fits reconfigures and recovers. Returns whether the surface
+    /// was reconfigured.
+    fn resize(&mut self, size: PhysicalSize<u32>) -> bool {
+        let current = (self.config.width, self.config.height);
+        match self.gate.resize(current, (size.width, size.height)) {
+            ResizeDecision::Accept { width, height } => {
+                self.config.width = width;
+                self.config.height = height;
+                self.surface.configure(&self.gpu.device, &self.config);
+                self.refused = None;
+                true
+            }
+            ResizeDecision::Unchanged => false,
+            ResizeDecision::Refuse(why) => {
+                let requested = (size.width, size.height);
+                if self.refused != Some(requested) {
+                    self.refused = Some(requested);
+                    eprintln!(
+                        "hill: keeping the {}x{} surface: {}; it is drawn again once the window \
+                         fits",
+                        self.config.width,
+                        self.config.height,
+                        why.describe()
+                    );
+                }
+                false
+            }
         }
-        self.config.width = size.width;
-        self.config.height = size.height;
-        self.surface.configure(&self.gpu.device, &self.config);
     }
 
     /// Draws one frame. An occluded or stale surface is a skip, not an error.
+    ///
+    /// `Lost` and `Outdated` replay `config`, which only ever holds an extent the
+    /// [`ExtentGate`] accepted: a stale surface cannot resurrect a refused size.
     fn draw(&mut self) -> Result<bool> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -1093,11 +1345,39 @@ struct App {
     /// Redraws handled, whether or not a frame could be presented.
     ticks: u32,
     presented: u32,
+    /// The first failure that ended the run.
+    ///
+    /// The event loop stops by exiting, which reports success, so the failure is
+    /// kept here and returned by [`run_window`] once the loop has returned.
+    failure: Option<anyhow::Error>,
 }
 
 impl App {
     /// Advances the session, coalesces at most one mesh upload, and draws.
+    ///
+    /// Any failure — a surface validation error, a draw that cannot complete, a
+    /// capped run that presented nothing — ends the run through [`App::fail`], so
+    /// the process exits nonzero rather than reporting success.
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        match self.step() {
+            Ok(Step::Continue) => {}
+            Ok(Step::Stop) => event_loop.exit(),
+            Err(error) => self.fail(event_loop, error),
+        }
+    }
+
+    /// Ends the run with `error`, keeping the first failure for the exit status.
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        } else {
+            log::warn!("a later failure while shutting down: {error:#}");
+        }
+        event_loop.exit();
+    }
+
+    /// One redraw: advance, upload at most once, draw, and decide whether to run on.
+    fn step(&mut self) -> Result<Step> {
         let App {
             options,
             play,
@@ -1107,12 +1387,14 @@ impl App {
             presented,
             ..
         } = self;
+        // A redraw before the window exists yet does nothing, but it must not end
+        // the run: `resumed` is what creates the window.
         let Some(state) = state.as_mut() else {
-            return;
+            return Ok(Step::Continue);
         };
-        if options.frames > 0 && *ticks >= options.frames {
-            event_loop.exit();
-            return;
+        let frames = options.frames;
+        if frames > 0 && *ticks >= frames {
+            return Ok(Step::Stop);
         }
         *ticks += 1;
 
@@ -1136,37 +1418,53 @@ impl App {
             .renderer
             .set_view_proj(&state.gpu.queue, play.camera().view_proj(aspect));
 
-        match state.draw() {
-            Ok(true) => *presented += 1,
-            Ok(false) => {}
-            Err(error) => {
-                log::error!("draw failed: {error:#}");
-                event_loop.exit();
-                return;
-            }
+        if state.draw().context("drawing a frame")? {
+            *presented += 1;
         }
 
-        if options.frames > 0 && *ticks >= options.frames {
-            println!(
-                "hill: {} redraw(s), {} frame(s) presented at {}x{} on {} ({:?})",
-                *ticks,
-                *presented,
-                state.config.width,
-                state.config.height,
-                state.gpu.adapter_info.name,
-                state.gpu.adapter_info.backend
-            );
-            if *presented == 0 {
-                println!(
-                    "hill: no frame was presented (the window is occluded or the session has no \
-                     desktop); the --out capture is the authoritative check"
-                );
+        match frame_limit(frames, *ticks, *presented) {
+            FrameLimit::Running => {
+                state.window.request_redraw();
+                Ok(Step::Continue)
             }
-            event_loop.exit();
-        } else {
-            state.window.request_redraw();
+            FrameLimit::Reached => {
+                println!(
+                    "hill: {} redraw(s), {} frame(s) presented at {}x{} on {} ({:?})",
+                    *ticks,
+                    *presented,
+                    state.config.width,
+                    state.config.height,
+                    state.gpu.adapter_info.name,
+                    state.gpu.adapter_info.backend
+                );
+                Ok(Step::Stop)
+            }
+            FrameLimit::ReachedWithoutFrame => {
+                println!(
+                    "hill: {} redraw(s), 0 frame(s) presented at {}x{} on {} ({:?})",
+                    *ticks,
+                    state.config.width,
+                    state.config.height,
+                    state.gpu.adapter_info.name,
+                    state.gpu.adapter_info.backend
+                );
+                anyhow::bail!(
+                    "--frames {frames} handled {ticks} redraw(s) but presented no frame: the window \
+                     is occluded or this session has no desktop; pass --out PATH for the \
+                     authoritative offscreen capture, or drop --frames for an interactive run"
+                )
+            }
         }
     }
+}
+
+/// What one redraw did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Keep running.
+    Continue,
+    /// Stop the loop cleanly.
+    Stop,
 }
 
 impl ApplicationHandler for App {
@@ -1180,12 +1478,20 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                log::error!("failed to create a window: {error}");
-                event_loop.exit();
+                self.fail(
+                    event_loop,
+                    anyhow::Error::new(error).context("creating the window"),
+                );
                 return;
             }
         };
-        match WindowState::new(&self.instance, window.clone(), &self.play) {
+        let created = WindowState::new(
+            &self.instance,
+            window.clone(),
+            &self.play,
+            self.options.size,
+        );
+        match created {
             Ok(state) => {
                 println!(
                     "hill: {}x{} surface on {} ({:?})",
@@ -1204,8 +1510,7 @@ impl ApplicationHandler for App {
                 window.request_redraw();
             }
             Err(error) => {
-                log::error!("failed to initialize rendering: {error:#}");
-                event_loop.exit();
+                self.fail(event_loop, error.context("initializing the hill window"));
             }
         }
     }
@@ -1221,7 +1526,13 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => state.resize(size),
+            // A resize the gate refuses leaves the surface at its last accepted
+            // extent and is not retried; a resize that fits reconfigures here.
+            WindowEvent::Resized(size) => {
+                if state.resize(size) {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::Focused(false) => {
                 // No key is held and no drag survives the window losing focus.
                 self.play.lose_focus();
@@ -1270,6 +1581,9 @@ impl ApplicationHandler for App {
     /// A `--frames` run drives its own frames here, so it terminates even when
     /// the compositor never asks for a redraw (an occluded or headless session).
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failure.is_some() {
+            return;
+        }
         if self.options.frames > 0 && self.ticks < self.options.frames {
             self.frame(event_loop);
         }
@@ -1741,6 +2055,189 @@ mod tests {
         assert!(!first.4.is_empty());
     }
 
+    /// A gate whose device texture limit is `max_side`, at the example's budget.
+    fn gate(max_side: u32) -> ExtentGate {
+        ExtentGate::new(&wgpu::Limits {
+            max_texture_dimension_2d: max_side,
+            ..wgpu::Limits::default()
+        })
+    }
+
+    #[test]
+    fn the_extent_gate_accepts_a_normal_window_and_rejects_zeros() {
+        let gate = gate(8192);
+        assert_eq!(gate.max_side(), 8192);
+        assert_eq!(gate.check(960, 540), Ok(()));
+        assert_eq!(gate.check(1, 1), Ok(()));
+        assert_eq!(gate.check(0, 540), Err(ExtentRejection::Empty));
+        assert_eq!(gate.check(960, 0), Err(ExtentRejection::Empty));
+    }
+
+    #[test]
+    fn the_extent_gate_names_the_device_limit_it_hits() {
+        let gate = gate(512);
+        assert_eq!(
+            gate.check(513, 100),
+            Err(ExtentRejection::TooWide {
+                width: 513,
+                max: 512
+            })
+        );
+        assert_eq!(
+            gate.check(100, 513),
+            Err(ExtentRejection::TooTall {
+                height: 513,
+                max: 512
+            })
+        );
+        assert_eq!(gate.check(512, 512), Ok(()), "the limit itself is allowed");
+
+        let why = ExtentRejection::TooWide {
+            width: 900,
+            max: 512,
+        }
+        .describe();
+        assert!(why.contains("900") && why.contains("512"), "{why}");
+    }
+
+    #[test]
+    fn the_extent_gate_keeps_the_pixel_budget_under_the_device_limit() {
+        // The budget has to bind below a default 8192-square texture limit, or
+        // the device limit alone would be the only thing checked.
+        assert!(
+            MAX_SURFACE_PIXELS < 8192 * 8192,
+            "the surface budget has to be tighter than a 8192x8192 extent"
+        );
+
+        let gate = gate(16384);
+        // A 6K panel fits; 8K is past the example's own budget.
+        assert_eq!(gate.check(6016, 3384), Ok(()));
+        let refused = gate.check(7680, 4320).expect_err("8K is past the budget");
+        assert_eq!(
+            refused,
+            ExtentRejection::TooManyPixels {
+                pixels: 7680u64 * 4320,
+                budget: MAX_SURFACE_PIXELS
+            }
+        );
+        assert!(refused.describe().contains(&MAX_SURFACE_PIXELS.to_string()));
+        // The budget is a pixel count, not a side, so a long thin strip fits.
+        assert_eq!(gate.check(16384, 1), Ok(()));
+    }
+
+    #[test]
+    fn a_refused_resize_keeps_the_last_accepted_extent_and_a_valid_one_recovers() {
+        let gate = gate(512);
+        // The surface starts at an extent the device accepted.
+        let mut current = (512u32, 512u32);
+        assert_eq!(gate.check(current.0, current.1), Ok(()));
+        assert_eq!(gate.resize(current, current), ResizeDecision::Unchanged);
+
+        let requests = [
+            (900, 400),
+            (400, 900),
+            (0, 0),
+            (1024, 768),
+            (300, 200),
+            (700, 700),
+            (64, 64),
+        ];
+        let mut accepted = vec![current];
+        for requested in requests {
+            match gate.resize(current, requested) {
+                ResizeDecision::Accept { width, height } => {
+                    assert_eq!(
+                        (width, height),
+                        requested,
+                        "an accept is the request itself"
+                    );
+                    current = (width, height);
+                    accepted.push(current);
+                }
+                ResizeDecision::Unchanged => assert_eq!(requested, current),
+                ResizeDecision::Refuse(why) => {
+                    assert_eq!(why, gate.check(requested.0, requested.1).unwrap_err());
+                }
+            }
+            // The invariant that keeps a Lost/Outdated replay honest: whatever
+            // the window would configure now is an extent the gate accepts.
+            assert_eq!(gate.check(current.0, current.1), Ok(()));
+        }
+
+        assert_eq!(current, (64, 64), "the last accepted resize wins");
+        assert!(
+            accepted.contains(&(300, 200)),
+            "a resize that fits after a refusal has to be accepted: {accepted:?}"
+        );
+        assert_eq!(accepted.len(), 3, "only the two fitting requests moved it");
+    }
+
+    #[test]
+    fn the_requested_size_is_gated_before_the_window_is_drawn() {
+        let gate = gate(512);
+        assert_eq!(gate.requested((300, 200)).unwrap(), (300, 200));
+        assert_eq!(gate.requested((512, 512)).unwrap(), (512, 512));
+        let zero = gate.requested((0, 200)).unwrap_err().to_string();
+        assert!(
+            zero.contains(&ExtentRejection::Empty.describe()),
+            "a zero --size cannot be drawn: {zero}"
+        );
+
+        let error = gate
+            .requested((900, 200))
+            .expect_err("past the device limit");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--size 900x200"),
+            "the error names the ask: {message}"
+        );
+        assert!(
+            message.contains("512"),
+            "the error names the limit: {message}"
+        );
+        assert!(
+            message.contains("pass a smaller --size"),
+            "the error names the way out: {message}"
+        );
+    }
+
+    #[test]
+    fn the_window_extent_is_gated_before_the_first_configure() {
+        let gate = gate(512);
+        assert_eq!(gate.initial((300, 200)).unwrap(), (300, 200));
+        assert_eq!(
+            gate.initial((0, 0)).unwrap(),
+            (1, 1),
+            "a window that reports no size yet starts at 1x1"
+        );
+
+        let error = gate.initial((900, 200)).expect_err("past the device limit");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("900x200"),
+            "the error names the window extent: {message}"
+        );
+        assert!(
+            message.contains("512"),
+            "the error names the limit: {message}"
+        );
+    }
+
+    #[test]
+    fn a_frame_capped_run_that_presented_nothing_is_a_failure() {
+        // `--frames 0` is an interactive run: there is no cap to enforce.
+        assert_eq!(frame_limit(0, 10_000, 0), FrameLimit::Running);
+        // Inside the cap the run keeps going whether or not it presented yet.
+        assert_eq!(frame_limit(3, 2, 1), FrameLimit::Running);
+        assert_eq!(frame_limit(3, 2, 0), FrameLimit::Running);
+        // At the cap, a run that presented stops cleanly; a run that never
+        // presented is the failure the exit status has to reflect.
+        assert_eq!(frame_limit(3, 3, 3), FrameLimit::Reached);
+        assert_eq!(frame_limit(3, 3, 1), FrameLimit::Reached);
+        assert_eq!(frame_limit(3, 3, 0), FrameLimit::ReachedWithoutFrame);
+        assert_eq!(frame_limit(1, 1, 0), FrameLimit::ReachedWithoutFrame);
+    }
+
     #[test]
     fn the_options_take_only_the_documented_arguments() {
         fn args(items: &[&str]) -> Result<Options> {
@@ -1748,6 +2245,11 @@ mod tests {
         }
         assert_eq!(args(&[]).unwrap(), Options::default());
         assert_eq!(args(&["--frames", "3"]).unwrap().frames, 3);
+        assert_eq!(
+            args(&["--frames", "0"]).unwrap().frames,
+            0,
+            "--frames 0 is an interactive run, not an empty one"
+        );
         assert_eq!(
             args(&["--out", "target/hill.png"]).unwrap().out,
             Some(PathBuf::from("target/hill.png"))
