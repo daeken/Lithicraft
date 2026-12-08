@@ -1,0 +1,21 @@
+# Opt-in transport proof. Not a member of the root package and not a root dependency:
+# run it explicitly with `--manifest-path tools/nethernet-loopback/Cargo.toml`.
+
+[package]
+name = "nethernet-loopback"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Loopback proof of the NetherNet data-channel transport (synthetic peers, no server)"
+publish = false
+
+# Standalone workspace root so this crate never joins or changes the main build.
+[workspace]
+
+[dependencies]
+anyhow = "=1.0.100"
+bytes = "=1.12.1"
+# Sans-I/O WebRTC (ICE/DTLS/SCTP + data channels). MIT/Apache-2.0.
+rtc = "=0.21.3"
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }
