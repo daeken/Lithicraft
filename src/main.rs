@@ -29,6 +29,7 @@
 mod menu_renderer;
 mod menu_window;
 mod mesh;
+mod offline_hill;
 mod pack_ui_window;
 mod pixels;
 mod render;
