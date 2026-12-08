@@ -165,8 +165,10 @@
 //!
 //! # Non-claims
 //!
-//! Offscreen only: no window, DPI, input, focus or gameplay integration, and
-//! nothing in [`crate::ui`] changes. `en_US` only, one screen, ASCII glyph
+//! [`PackUi::render`] produces an image and nothing else: this module opens no
+//! window and has no DPI, focus, input or gameplay work. The opt-in `--pack-ui`
+//! window (`src/pack_ui_window.rs`) presents the same image through the menu's
+//! blit; nothing in [`crate::ui`] changes. `en_US` only, one screen, ASCII glyph
 //! coverage (lowercase is drawn as capitals and non-ASCII glyphs are skipped by
 //! the font), integer and percentage layout only. No pack stacking, override
 //! order, dependencies, subpacks or archives.

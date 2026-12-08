@@ -16,5 +16,6 @@ On macOS arm64, run `cargo run --locked -- --menu`. Select **Play** to open the 
 - `cargo run --locked -- --menu --out target/lithicraft-menu.png` captures the title menu offscreen through Metal.
 - `cargo run --locked -- --voxel-fixture` renders [two original voxel fixtures](fixtures/voxel/README.md) that differ by one block and checks the pixel difference.
 - `cargo run --locked --example item_texture_preview` previews one texture from the [included original resource pack](fixtures/pack-texture/README.md). Pass `-- --pack DIR --name NAME` to preview a supported PNG entry from your own directory-backed pack.
+- `cargo run --locked -- --pack-ui fixtures/pack-ui` shows one static screen from a directory-backed resource pack in a window, drawn from the pack's own screen file, text and PNGs and presented through the same blit as the menu. Pass your own pack directory after `--pack-ui`; no server or stock assets are involved, and a window larger than the preview's canvas budget is reported instead of painted (the CPU image is still available via `--example pack_ui_preview`).
 
 See the [local MCP tool](tools/lithicraft-mcp/README.md) for agent-driven screenshots and synthetic session controls.

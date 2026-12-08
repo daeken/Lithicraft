@@ -282,9 +282,10 @@ fn aspect(config: &wgpu::SurfaceConfiguration) -> f32 {
     config.width as f32 / config.height.max(1) as f32
 }
 
-/// Picks an sRGB surface format when one is available, keeping the renderer's
-/// lighting math identical between the window and the offline PNG.
-fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
+/// Picks an sRGB surface format when one is available, so every window here and
+/// the offline PNG use the same colour space (the menu and pack preview windows
+/// share this choice).
+pub(crate) fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
     const PREFERRED: [wgpu::TextureFormat; 2] = [
         wgpu::TextureFormat::Rgba8UnormSrgb,
         wgpu::TextureFormat::Bgra8UnormSrgb,

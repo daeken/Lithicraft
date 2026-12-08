@@ -16,13 +16,20 @@
 //! local synthetic scene and Escape backing out. `--menu --out PATH` renders
 //! that same menu offscreen through the same wgpu blit and checks its pixels.
 //!
+//! `--pack-ui DIR` is a separate, opt-in window: it shows the one static screen
+//! a user-local, directory-backed resource pack defines, painted by
+//! [`lithicraft::pack_ui`] and presented through the same blit the menu uses. It
+//! builds no scene and no menu, has no input beyond Escape, and never falls back
+//! to a stock asset.
+//!
 //! Nothing here talks to a Minecraft server: this slice exists to prove the
 //! render stack works on macOS arm64 before any protocol work depends on it,
-//! and the menu is deliberately offline-only.
+//! and the menu and pack preview are deliberately offline-only.
 
 mod menu_renderer;
 mod menu_window;
 mod mesh;
+mod pack_ui_window;
 mod pixels;
 mod render;
 mod scene;
@@ -35,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use lithicraft::pack_ui::PackUi;
 use lithicraft::ui::{Menu, Size, paint};
 
 use crate::scene::Scene;
@@ -50,6 +58,9 @@ const MIN_MARKER_PIXELS: usize = 400;
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse()?;
+    if let Some(pack_dir) = &args.pack_ui {
+        return run_pack_ui_window(pack_dir, &args);
+    }
     if args.voxel_fixture {
         return run_voxel_fixture(&args);
     }
@@ -107,8 +118,29 @@ fn main() -> Result<()> {
             };
             menu_window::run(&scene, &mesh, options)
         }
-        Mode::MenuOffscreen => unreachable!("handled before the scene is built"),
+        Mode::MenuOffscreen | Mode::PackUi { .. } => {
+            unreachable!("handled before the scene is built")
+        }
     }
+}
+
+/// Opens one directory-backed pack's static screen in a window.
+///
+/// This path builds no scene and no menu. A missing or rejected pack, or a
+/// requested size the preview cannot paint, fails before a window is created.
+fn run_pack_ui_window(pack_dir: &Path, args: &Args) -> Result<()> {
+    let Mode::PackUi { max_frames } = args.mode else {
+        bail!("--pack-ui did not select the pack UI mode");
+    };
+    pack_ui_window::check_canvas(args.size.0, args.size.1)?;
+    let pack = PackUi::open_dir(pack_dir)
+        .with_context(|| format!("opening the pack UI in {}", pack_dir.display()))?;
+    let options = pack_ui_window::Options {
+        size: args.size,
+        max_frames,
+        ..pack_ui_window::Options::default()
+    };
+    pack_ui_window::run(pack, options)
 }
 
 /// Renders the offline title screen through the window's own blit path and
@@ -120,8 +152,8 @@ fn main() -> Result<()> {
 fn run_menu_offscreen(args: &Args) -> Result<()> {
     let (width, height) = args.size;
     let instance = render::create_instance();
-    let gpu = pollster::block_on(render::Gpu::init(&instance, None))
-        .context("initializing wgpu (is a Metal device available?)")?;
+    let gpu =
+        pollster::block_on(render::Gpu::init(&instance, None)).context("initializing wgpu")?;
     println!(
         "adapter: {} ({:?}, {:?})",
         gpu.adapter_info.name, gpu.adapter_info.backend, gpu.adapter_info.device_type
@@ -158,8 +190,8 @@ fn run_menu_offscreen(args: &Args) -> Result<()> {
 fn run_offscreen(args: &Args, scene: &Scene, mesh: &mesh::Mesh) -> Result<()> {
     let (width, height) = args.size;
     let instance = render::create_instance();
-    let gpu = pollster::block_on(render::Gpu::init(&instance, None))
-        .context("initializing wgpu (is a Metal device available?)")?;
+    let gpu =
+        pollster::block_on(render::Gpu::init(&instance, None)).context("initializing wgpu")?;
     println!(
         "adapter: {} ({:?}, {:?})",
         gpu.adapter_info.name, gpu.adapter_info.backend, gpu.adapter_info.device_type
@@ -214,10 +246,10 @@ fn run_offscreen(args: &Args, scene: &Scene, mesh: &mesh::Mesh) -> Result<()> {
 fn run_voxel_fixture(args: &Args) -> Result<()> {
     if matches!(
         args.mode,
-        Mode::Window { .. } | Mode::Menu { .. } | Mode::MenuOffscreen
+        Mode::Window { .. } | Mode::Menu { .. } | Mode::MenuOffscreen | Mode::PackUi { .. }
     ) {
         bail!(
-            "--voxel-fixture is an offline check; it cannot be combined with --window, --frames or --menu"
+            "--voxel-fixture is an offline check; it cannot be combined with --window, --frames, --menu or --pack-ui"
         );
     }
     if args.scene_given {
@@ -276,6 +308,10 @@ enum Mode {
     },
     /// The offline menu blitted offscreen into `--out`.
     MenuOffscreen,
+    /// One static pack-defined screen in a window, from `--pack-ui DIR`.
+    PackUi {
+        max_frames: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -314,6 +350,8 @@ struct Args {
     scene: SceneChoice,
     scene_given: bool,
     voxel_fixture: bool,
+    /// The pack directory given to `--pack-ui`, if any.
+    pack_ui: Option<PathBuf>,
     size: (u32, u32),
     out: PathBuf,
     out_given: bool,
@@ -332,18 +370,23 @@ impl Args {
             scene: SceneChoice::Default,
             scene_given: false,
             voxel_fixture: false,
+            pack_ui: None,
             size: DEFAULT_SIZE,
             out: PathBuf::from(DEFAULT_OUT),
             out_given: false,
         };
         let mut menu = false;
         let mut window = false;
+        let mut window_flag = false;
         let mut max_frames = 0;
         let mut argv = argv;
         while let Some(arg) = argv.next() {
             match arg.as_str() {
                 "--menu" => menu = true,
-                "--window" => window = true,
+                "--window" => {
+                    window = true;
+                    window_flag = true;
+                }
                 "--frames" => {
                     let value = argv.next().context("--frames needs a frame count")?;
                     max_frames = value
@@ -357,6 +400,11 @@ impl Args {
                     args.scene_given = true;
                 }
                 "--voxel-fixture" => args.voxel_fixture = true,
+                "--pack-ui" => {
+                    let value = argv.next().context("--pack-ui needs a pack directory")?;
+                    ensure!(!value.is_empty(), "--pack-ui needs a pack directory");
+                    args.pack_ui = Some(PathBuf::from(value));
+                }
                 "--out" | "-o" => {
                     args.out = PathBuf::from(argv.next().context("--out needs a path")?);
                     args.out_given = true;
@@ -375,7 +423,31 @@ impl Args {
 
         // `--menu --out` means "review the menu headlessly"; plain `--menu`
         // opens the window. Without either flag the smoke render is unchanged.
-        args.mode = if menu {
+        // `--pack-ui` is its own window and shares nothing with the other modes
+        // but `--frames` and `--size`, so a mix is an error instead of a mode.
+        args.mode = if args.pack_ui.is_some() {
+            ensure!(
+                !menu,
+                "--pack-ui opens its own window; it cannot be combined with --menu"
+            );
+            ensure!(
+                !window_flag,
+                "--pack-ui opens its own window; it cannot be combined with --window"
+            );
+            ensure!(
+                !args.voxel_fixture,
+                "--pack-ui cannot be combined with --voxel-fixture"
+            );
+            ensure!(
+                !args.scene_given,
+                "--pack-ui shows a pack-defined screen; it cannot be combined with --scene"
+            );
+            ensure!(
+                !args.out_given,
+                "--pack-ui is a window preview; examples/pack_ui_preview writes the CPU image to a PNG instead of --out"
+            );
+            Mode::PackUi { max_frames }
+        } else if menu {
             if args.out_given {
                 Mode::MenuOffscreen
             } else {
@@ -416,12 +488,20 @@ fn print_usage() {
                             PNGs; --out names the marker frame)\n\
            --window         Render into a window instead of a PNG\n\
            --menu           Show the offline menu in a window (no server)\n\
-           --frames <n>     With --window or --menu, exit after n frames\n\
-                            (0 = until closed)\n\
+           --pack-ui <dir>  Show one static screen from a directory-backed\n\
+                            resource pack in a window (no server, no input\n\
+                            beyond Escape)\n\
+           --frames <n>     With --window, --menu or --pack-ui, exit after n\n\
+                            frames (0 = until closed)\n\
            -h, --help       Show this help\n\n\
          With --menu, adding --out <path> renders the same menu offscreen\n\
          through the window's blit path and checks its pixels instead of\n\
-         opening a window.\n",
+         opening a window.\n\n\
+         --pack-ui needs an existing pack directory and opens its own window;\n\
+         it cannot be combined with --menu, --window, --scene, --out or\n\
+         --voxel-fixture. A window past the preview's canvas budget is\n\
+         reported and not painted; examples/pack_ui_preview writes the same\n\
+         CPU image to a PNG instead.\n",
         DEFAULT_SIZE.0, DEFAULT_SIZE.1
     );
 }
@@ -503,6 +583,66 @@ mod tests {
                 .size,
             (640, 360)
         );
+    }
+
+    #[test]
+    fn the_pack_ui_flag_is_opt_in_and_takes_a_directory() {
+        // No default pack: the directory is always named on the command line.
+        assert_eq!(
+            parse(&["--pack-ui", "fixtures/pack-ui"]).unwrap().mode,
+            Mode::PackUi { max_frames: 0 }
+        );
+        let args = parse(&["--pack-ui", "fixtures/pack-ui", "--frames", "4"]).unwrap();
+        assert_eq!(args.mode, Mode::PackUi { max_frames: 4 });
+        assert_eq!(args.pack_ui.as_deref(), Some(Path::new("fixtures/pack-ui")));
+        assert_eq!(
+            parse(&["--pack-ui", "p", "--size", "320x200"])
+                .unwrap()
+                .size,
+            (320, 200)
+        );
+
+        assert!(parse(&["--pack-ui"]).is_err());
+        assert!(parse(&["--pack-ui", ""]).is_err());
+
+        // The existing modes keep their shapes.
+        assert_eq!(parse(&[]).unwrap().mode, Mode::Offscreen);
+        assert_eq!(
+            parse(&["--menu"]).unwrap().mode,
+            Mode::Menu { max_frames: 0 }
+        );
+    }
+
+    #[test]
+    fn the_pack_ui_flag_conflicts_with_the_other_modes() {
+        for argv in [
+            &["--pack-ui", "p", "--menu"][..],
+            &["--pack-ui", "p", "--window"][..],
+            &["--pack-ui", "p", "--out", "x.png"][..],
+            &["--pack-ui", "p", "--scene", "marker-moved"][..],
+            &["--pack-ui", "p", "--voxel-fixture"][..],
+        ] {
+            assert!(parse(argv).is_err(), "{argv:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_missing_pack_fails_before_a_window_opens() {
+        let args = parse(&["--pack-ui", "no-such-pack-ui"]).unwrap();
+        let error = run_pack_ui_window(Path::new("no-such-pack-ui"), &args)
+            .expect_err("a missing pack must fail");
+        assert!(
+            format!("{error:#}").contains("no-such-pack-ui"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_pack_preview_fails_before_a_window_opens() {
+        let args = parse(&["--pack-ui", "fixtures/pack-ui", "--size", "5120x2880"]).unwrap();
+        let error = run_pack_ui_window(Path::new("fixtures/pack-ui"), &args)
+            .expect_err("the preview cannot paint a 5K window");
+        assert!(format!("{error:#}").contains("5120x2880"), "{error:#}");
     }
 
     #[test]

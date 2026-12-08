@@ -302,6 +302,32 @@ Fit check: `packui.title` is 18 glyphs, 428 px at scale 4 (height 28);
   `manifest.dependencies` (used by the MIT sample's pack) is ignored by the
   existing reader and is not honoured here either.
 
+## Slice P2: the same static screen in a window
+
+Backfill after P1: `--pack-ui DIR` (a binary flag with no default pack) opens the
+screen P1 already supports in a winit window. It reuses
+`menu_renderer::MenuRenderer` (the menu's texture blit) and `PackUi::render`;
+no shader, pipeline, menu state or gameplay code is added or changed, and
+`src/ui`, `--menu` and `examples/pack_ui_preview.rs` stay as they are.
+
+- Window glue lives in `src/pack_ui_window.rs`. It builds no scene, menu or
+  walker, and routes no input beyond Escape and window close.
+- The preview paints at the window's own physical size only while that size is
+  inside `PackUi`'s existing canvas budget (8,388,608 px total, 16,384 px per
+  side). An unchanged size is neither repainted nor re-uploaded. A window that
+  grows past the budget keeps the last image and reports the skip once,
+  allocating nothing, and recovers on the next resize that fits. A zero-size
+  resize is ignored.
+- The starting window must fit the budget; otherwise the run fails before the
+  pack is opened, naming the limit and `--size`.
+- No display: the run reports the missing window or display and exits non-zero
+  instead of waiting. `examples/pack_ui_preview` remains the offscreen path.
+
+Non-claims: still one static screen, one `main` entry point, `en_US`, ASCII
+glyphs, no DPI- or input-driven UI, no Bedrock JSON UI engine, no stock assets
+and no server. A presented window proves this presenter path on this machine,
+not Minecraft compatibility.
+
 ## Undocumented or broken syntax (flag separately)
 
 These are blockers for any wider claim, not for P1 as scoped:
