@@ -1,0 +1,11 @@
+menu.title=Lithicraft Fixture World
+menu.play=Enter the fixture	## documented tab-hash comment terminator
+menu.settings=Settings	#
+menu.quit=Leave
+settings.fullscreen=Fullscreen window
+settings.fov=Field of view
+lantern.name=Copper Lantern
+lantern.description=A warm light for a quiet cave.
+hint.recipe=sand + copper = lantern
+status.wayfarers=%1$s of %2$s wayfarers
+status.none=No wayfarers nearby
