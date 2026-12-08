@@ -36,6 +36,7 @@ mod scene;
 mod voxel_fixture;
 #[cfg(test)]
 mod voxel_neighbors;
+mod voxel_pick;
 mod window;
 
 use std::path::{Path, PathBuf};
