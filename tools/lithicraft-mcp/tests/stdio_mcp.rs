@@ -133,6 +133,13 @@ impl McpClient {
             }
         }
     }
+
+    /// Kills this host abruptly, as a crashed controller process would.
+    fn kill(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Drop for McpClient {
@@ -143,9 +150,62 @@ impl Drop for McpClient {
 }
 
 fn out_dir() -> PathBuf {
-    let path = std::env::temp_dir().join(format!("lithicraft-mcp-test-{}", std::process::id()));
+    out_dir_named("main")
+}
+
+fn out_dir_named(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "lithicraft-mcp-test-{}-{label}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&path);
     path
+}
+
+fn handshake(client: &mut McpClient, id: u64) {
+    client.request(
+        id,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "lithicraft-mcp-test", "version": "0" }
+        }),
+    );
+    client.notify("notifications/initialized");
+}
+
+fn call(client: &mut McpClient, id: u64, name: &str, arguments: Value) -> Value {
+    client.request(
+        id,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+}
+
+fn structured(response: &Value) -> &Value {
+    assert!(
+        response.get("error").is_none(),
+        "unexpected JSON-RPC error: {response}"
+    );
+    let result = &response["result"];
+    assert!(
+        result.get("isError").is_none(),
+        "unexpected tool error: {result}"
+    );
+    &result["structuredContent"]
+}
+
+fn frame_png(response: &Value) -> Vec<u8> {
+    let content = response["result"]["content"]
+        .as_array()
+        .expect("content array");
+    let image = content
+        .iter()
+        .find(|block| block["type"] == "image")
+        .expect("image block");
+    assert_eq!(image["mimeType"], "image/png");
+    base64::decode(image["data"].as_str().expect("base64 image data")).expect("valid base64 image")
 }
 
 #[test]
@@ -170,12 +230,15 @@ fn real_handshake_lists_and_renders_both_synthetic_scenes() {
     assert!(init_result["instructions"].as_str().is_some());
     client.notify("notifications/initialized");
 
-    // 2. Tool discovery: exactly one tool, with a closed input schema.
+    // 2. Tool discovery: the render smoke plus five typed session tools, all
+    //    with closed input schemas.
     let list = client.request(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 1);
-    let tool = &tools[0];
-    assert_eq!(tool["name"], "render_scene");
+    assert_eq!(tools.len(), 6);
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "render_scene")
+        .expect("render_scene tool");
     let properties = tool["inputSchema"]["properties"]
         .as_object()
         .expect("input schema properties");
@@ -391,6 +454,157 @@ fn default_output_is_a_fresh_owner_only_directory_per_launch() {
     let status = client.close();
     assert!(status.success(), "server exited with {status}");
     std::fs::remove_dir_all(&directory).expect("cleanup");
+}
+
+/// Two controllers launch two independent stdio hosts. Each host owns one
+/// bounded session; there is no hub and nothing is shared between them. The test
+/// proves the sessions stay separate, that a change on one host is invisible on
+/// the other, and that killing and relaunching one host leaves the other
+/// working.
+#[test]
+fn two_independent_hosts_keep_separate_sessions_and_survive_a_kill() {
+    let dir_a = out_dir_named("controller-a");
+    let dir_b = out_dir_named("controller-b");
+    let mut a = McpClient::spawn(Some(dir_a.clone()));
+    let mut b = McpClient::spawn(Some(dir_b.clone()));
+    handshake(&mut a, 1);
+    handshake(&mut b, 1);
+
+    // The stateless smoke image is the reference the default session frame must
+    // reproduce byte for byte.
+    let reference = frame_png(&call(
+        &mut a,
+        2,
+        "render_scene",
+        json!({ "scene": "default" }),
+    ));
+
+    // A frame before open is refused without rendering.
+    let before_open = call(&mut b, 2, "session_frame", json!({}));
+    assert_eq!(before_open["result"]["isError"], true);
+
+    let opened_a = structured(&call(&mut a, 3, "session_open", json!({})))["launch_id"]
+        .as_str()
+        .expect("launch a")
+        .to_owned();
+    let opened_a_session = structured(&call(&mut a, 4, "session_state", json!({})))["session_id"]
+        .as_str()
+        .expect("session a")
+        .to_owned();
+    let opened_b = structured(&call(&mut b, 3, "session_open", json!({})))["launch_id"]
+        .as_str()
+        .expect("launch b")
+        .to_owned();
+    let opened_b_state = structured(&call(&mut b, 4, "session_state", json!({}))).clone();
+    let session_b = opened_b_state["session_id"]
+        .as_str()
+        .expect("session b")
+        .to_owned();
+    assert_ne!(opened_a, opened_b, "launches must be distinct");
+    assert_ne!(opened_a_session, session_b, "sessions must be distinct");
+    assert_eq!(opened_b_state["state"], "open");
+
+    let first_a = call(&mut a, 5, "session_frame", json!({}));
+    let first_b = call(&mut b, 5, "session_frame", json!({}));
+    let png_a0 = frame_png(&first_a);
+    let png_b0 = frame_png(&first_b);
+    assert_eq!(
+        png_a0, reference,
+        "the default session frame must equal render_scene's default PNG"
+    );
+    assert_eq!(
+        png_a0, png_b0,
+        "both hosts draw the same deterministic fixture"
+    );
+    let state_a0 = structured(&first_a);
+    assert_eq!(state_a0["launch_id"], opened_a.as_str());
+    assert_eq!(state_a0["session_id"], opened_a_session.as_str());
+    assert_eq!(state_a0["state"], "open");
+    assert_eq!(state_a0["frames"], 1);
+    assert_eq!(state_a0["marker_slab"], 3);
+    let saved_a = state_a0["saved_path"].as_str().expect("saved path");
+    assert!(
+        PathBuf::from(saved_a).starts_with(&dir_a),
+        "{saved_a} escaped host A's output directory"
+    );
+    let saved_name = PathBuf::from(saved_a)
+        .file_name()
+        .expect("file name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(saved_name.contains(&opened_a), "{saved_name}");
+    assert!(saved_name.contains(&opened_a_session), "{saved_name}");
+    assert_eq!(std::fs::read(saved_a).expect("saved frame"), png_a0);
+
+    // Controller A changes its own session. Host B must not notice.
+    let changed = structured(&call(
+        &mut a,
+        6,
+        "session_input",
+        json!({ "marker_slab": 0 }),
+    ))
+    .clone();
+    assert_eq!(changed["revision"], 1);
+    assert_eq!(changed["marker_slab"], 0);
+    let second_a = call(&mut a, 7, "session_frame", json!({}));
+    let png_a1 = frame_png(&second_a);
+    assert_ne!(
+        png_a1, reference,
+        "changing the marker slab must change the image"
+    );
+    let state_a1 = structured(&second_a);
+    assert_eq!(state_a1["marker_slab"], 0);
+    assert_eq!(state_a1["revision"], 1);
+    assert_eq!(state_a1["frames"], 2);
+
+    let state_b = structured(&call(&mut b, 6, "session_state", json!({}))).clone();
+    assert_eq!(state_b["launch_id"], opened_b.as_str());
+    assert_eq!(state_b["session_id"], session_b.as_str());
+    assert_eq!(state_b["marker_slab"], 3, "host B's input changed");
+    assert_eq!(state_b["revision"], 0);
+    assert_eq!(state_b["frames"], 1);
+    let third_b = call(&mut b, 7, "session_frame", json!({}));
+    assert_eq!(frame_png(&third_b), reference, "host B's frame changed");
+    assert_eq!(structured(&third_b)["frames"], 2);
+
+    // Kill controller A's host abruptly. Controller B keeps its session and
+    // keeps rendering.
+    a.kill();
+    let after_kill_b = call(&mut b, 8, "session_frame", json!({}));
+    assert_eq!(frame_png(&after_kill_b), reference);
+    let state_b_after_kill = structured(&after_kill_b);
+    assert_eq!(state_b_after_kill["session_id"], session_b.as_str());
+    assert_eq!(state_b_after_kill["frames"], 3);
+
+    // Relaunch controller A's host while B is still live. The new host is a new
+    // launch with a fresh session, and it is not a reconnect to the killed one.
+    let mut a2 = McpClient::spawn(Some(dir_a));
+    handshake(&mut a2, 1);
+    let reopened = structured(&call(&mut a2, 2, "session_open", json!({}))).clone();
+    assert_ne!(
+        reopened["launch_id"].as_str(),
+        Some(opened_a.as_str()),
+        "relaunch reused the old launch id"
+    );
+    assert_ne!(
+        reopened["session_id"].as_str(),
+        Some(opened_a_session.as_str()),
+        "relaunch reused the old session id"
+    );
+    let relaunched_frame = call(&mut a2, 3, "session_frame", json!({}));
+    assert_eq!(frame_png(&relaunched_frame), reference);
+    let still_b = call(&mut b, 9, "session_frame", json!({}));
+    assert_eq!(frame_png(&still_b), reference);
+    assert_eq!(structured(&still_b)["session_id"], session_b.as_str());
+
+    let closed_a = structured(&call(&mut a2, 4, "session_close", json!({}))).clone();
+    assert_eq!(closed_a["state"], "closed");
+    let closed_b = structured(&call(&mut b, 10, "session_close", json!({}))).clone();
+    assert_eq!(closed_b["state"], "closed");
+    assert_eq!(closed_b["session_id"], session_b.as_str());
+
+    assert!(a2.close().success());
+    assert!(b.close().success());
 }
 
 fn decode_png(bytes: &[u8]) -> OffscreenImage {

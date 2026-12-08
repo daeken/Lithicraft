@@ -1,10 +1,24 @@
-# Lithicraft local MCP server (synthetic render smoke)
+# Lithicraft local MCP server (synthetic render smoke + host session)
 
 Opt-in, **local-only** MCP server over stdio for agent-driven smoke testing of
-Lithicraft's existing synthetic renderer. It exposes one tool, `render_scene`,
-which renders the two synthetic scenes the client already has (`default` and
-`marker-moved`) through the client's own wgpu/Metal code and returns the
-screenshot plus a structured result.
+Lithicraft's existing synthetic renderer. It exposes the stateless
+`render_scene` tool over the two synthetic scenes the client already has
+(`default` and `marker-moved`), plus five typed session tools
+(`session_open`, `session_state`, `session_input`, `session_frame`,
+`session_close`) over one bounded, deterministic synthetic-fixture session per
+host. Every picture comes from the client's own wgpu/Metal code.
+
+## Multi-controller model
+
+One server process is one **host**, and a controller launches its own host on
+its own stdin/stdout. Two controllers therefore mean two independent processes.
+Each process owns exactly one session slot in its own memory. There is no hub,
+no registry, no shared world, no cross-host message path and no network
+listener: what controller A does cannot be observed by controller B. This is a
+test harness for typed session control, **not multiplayer** and not a claim that
+the two hosts are players in one world. Killing one host leaves the other
+untouched; relaunching the killed controller's host creates a new launch with a
+fresh opaque id, not a reconnect to the old session.
 
 This is testing infrastructure, not a client feature and not an M1 deliverable.
 It is standalone: its own `Cargo.toml`, `Cargo.lock` and `[workspace]` root. It is
@@ -23,6 +37,9 @@ What it does:
   Stdout carries protocol messages only; diagnostics go to stderr.
 - Renders the two existing synthetic scenes (`Scene::default_smoke` and
   `Scene::moved_marker_fixture`) at a caller-chosen size within fixed bounds.
+- Runs one typed session per host: open, read state, apply one bounded marker-slab
+  input, render the deterministic fixture frame, close. Both opaque ids are
+  server-generated and cannot be chosen by the caller.
 - Runs the root's own marker self-check (`MIN_MARKER_PIXELS = 400`) and only
   returns `ok: true` when it passes.
 - Returns the PNG as an MCP `image` content block (base64 `image/png`), the same
@@ -44,13 +61,14 @@ What it is **not**, and does not claim:
   authenticates anyone, or speaks the Bedrock protocol.
 - No stock assets, no Mojang code, no Bedrock parsing, no compatibility claim.
   The rendered picture is the existing synthetic slabs-and-marker scene.
-- No caller-controlled command, PATH lookup, URL, filesystem path, or arbitrary
-  scene geometry. The complete argument set is `scene` (an enum of two names),
-  `width` and `height` (bounded integers). Unknown arguments are rejected, not
-  ignored.
-- Not multi-session yet. One request at a time, no session registry, no
-  cancellation of an in-flight render. See the last section for the intended
-  path.
+- No caller-controlled command, PATH lookup, URL, filesystem path, arbitrary
+  scene geometry, target or credential. `render_scene` accepts only a scene enum
+  and a bounded size; the session tools accept only a bounded marker-slab index
+  and a bounded size. Unknown arguments are rejected, not ignored.
+- Not multi-session within one host, and not a hub. One request at a time, one
+  session slot per process, no cross-host state, no session registry, no
+  cancellation of an in-flight render. Two controllers are two processes, not
+  two players in a shared world. See the last section for the remaining path.
 
 ## Build and run
 
@@ -129,6 +147,51 @@ Error behaviour:
   already exists): the render still succeeds, `saved_path` is `null` and
   `save_error` carries the path and reason. Nothing at that path is modified.
 
+## Session tools
+
+Each host process has one session slot. Tools are dispatched by name; every
+input schema is closed (`additionalProperties: false`) and no session tool has a
+target, command, path, URL, credential or environment argument.
+
+| Tool | Arguments | Effect |
+| --- | --- | --- |
+| `session_open` | none | Opens the slot if it is empty or closed; errors if a session is already open. Generates a fresh opaque session id. |
+| `session_state` | none | Returns the typed state document; changes nothing. |
+| `session_input` | `marker_slab` integer, `0..=3` | Moves the marker to the centre of that slab of the fixed fixture, increments `revision`, keeps the default marker colour. Deterministic and bounded. |
+| `session_frame` | `width`, `height` (same bounds as `render_scene`) | Renders the current fixture viewpoint and returns the PNG plus the state document and render measurements. Increments `frames` only when the frame completes. |
+| `session_close` | none | Closes the open session; errors if nothing is open. A later `session_open` gets a new session id in the same launch. |
+
+State document (`structuredContent` for open/state/input/close, and part of a
+frame result):
+
+| Field | Meaning |
+| --- | --- |
+| `launch_id` | Opaque 16-hex id for this server process launch. Stable until the process exits; compare it, do not parse it. |
+| `session_id` | Opaque 16-hex id for the current session, or `null` when none exists. Fresh for every open and never caller-chosen. |
+| `state` | `none`, `open` or `closed` |
+| `target` | Always `synthetic-render-fixture`; a fixed constant, never an input. |
+| `marker_slab` | Current bounded input, or `null` when none exists. |
+| `revision` | Number of accepted inputs in this session. |
+| `frames` | Number of completed frames in this session; a failed or timed-out render does not advance it. |
+
+A frame result adds the same render fields as `render_scene` (`width`, `height`,
+`adapter`, `backend`, `marker_pixels`, `marker_bbox`, `self_check`,
+`mesh_vertices`, `mesh_triangles`, `png_bytes`, `png_base64_bytes`,
+`png_fnv1a64`, `saved_path`, `save_error`, `duration_ms`) but no `scene` field;
+`marker_slab` identifies the viewpoint. Evidence files are named
+`render-<launch-tag>-session-<launch_id>-<session_id>-slab<n>-WxH-frame-NNNN.png`,
+so two controllers sharing one operator directory cannot collide and a file can
+be attributed to one session.
+
+With no `session_input`, the default session frame is **byte-identical** to
+`render_scene` with `scene: "default"`; the integration test asserts that. Every
+bounded marker-slab input is rendered at the minimum advertised size in a unit
+test, so the size bounds do not advertise a frame the marker check would reject.
+
+State errors (frame before open, input after close, a second open) are tool
+results with `isError: true`. Malformed arguments, an out-of-range `marker_slab`
+and unknown arguments are JSON-RPC `-32602` errors, as with `render_scene`.
+
 ## Evidence (2026-12-08, macOS 27.0.1 arm64, Apple M4)
 
 ```sh
@@ -137,9 +200,9 @@ cargo clippy --offline --locked --manifest-path tools/lithicraft-mcp/Cargo.toml 
 cargo fmt --manifest-path tools/lithicraft-mcp/Cargo.toml --all -- --check
 ```
 
-Observed: 51 library tests, 3 binary tests and two end-to-end stdio tests pass;
-clippy and fmt are clean. The library tests include the root render modules'
-own tests, because those modules are compiled here by path.
+Observed: 57 library tests, 3 binary tests and three end-to-end stdio tests
+pass; clippy and fmt are clean. The library tests include the root render
+modules' own tests, because those modules are compiled here by path.
 
 The end-to-end test (`tests/stdio_mcp.rs`) spawns the real binary, performs the
 real handshake, lists tools, and calls `render_scene` for **both** scenes at
@@ -151,6 +214,19 @@ argument and an unknown tool name without disturbing the session. A second
 end-to-end test starts the server with no `--out-dir`, renders one scene, and
 requires the reported file to sit in a plain (not symlinked) `lithicraft-mcp-<pid>-*`
 directory under the temp directory with mode `0700`.
+
+The third end-to-end test (`two_independent_hosts_keep_separate_sessions_and_survive_a_kill`)
+launches **two server processes at once**, one per controller, each with its own
+handle and output directory. It opens a session in each, requires the default
+session frame on both to be byte-identical to `render_scene`'s `default` PNG,
+and requires the two launch and session ids to differ. Controller A then sends
+`session_input {marker_slab: 0}` and renders a different image; host B's state
+still reports `marker_slab: 3`, `revision: 0`, the same session id, and its next
+frame is unchanged. The test then kills host A abruptly and requires host B to
+keep serving frames with its session intact, relaunches A's host while B is
+still live, and requires the new host to have new opaque ids and to render
+again. It is a process-level test of independence, not a shared-world test:
+nothing is exchanged between the two hosts.
 
 `--selftest` on this machine:
 
@@ -193,10 +269,10 @@ socket dependency, and the root package does not depend on this crate.
   reports a tool error. A GPU call cannot be cancelled, so on timeout the worker
   is abandoned and the session refuses further renders until restart rather than
   piling up stuck threads.
-- **Bounded everywhere a caller can reach.** One scene enum, two bounded
-  integers, a 64 KiB request line, an 8 MiB response cap, a fixed output
-  directory. There is no `command`, `path`, `url`, `token` or environment field
-  in any schema.
+- **Bounded everywhere a caller can reach.** One scene enum, one marker-slab
+  index, two bounded image sizes, one session slot per host, a 64 KiB request
+  line, an 8 MiB response cap, a fixed output directory. There is no `command`,
+  `path`, `url`, `target`, `token` or environment field in any input schema.
 - **No new hashing/encoding dependencies.** Base64 is ~100 lines with RFC 4648
   vectors; the reported digest is FNV-1a 64 and is labelled as such.
 - **Evidence files are never overwritten.** Every PNG is opened with
@@ -214,38 +290,40 @@ socket dependency, and the root package does not depend on this crate.
 - Verified only on macOS arm64 with Metal and the wgpu 30 backend the client
   already pins. The tool would need a different wgpu backend feature to run
   elsewhere; that is not claimed.
-- The deadline is wall-clock around the render thread, not a GPU-level timeout.
+- One session slot per host process. There is no queue of sessions, no session
+  listing, no hub and no cross-host channel; two controllers are two independent
+  processes and nothing they do is visible to each other. No multiplayer,
+  shared-world or player-identity claim is made or implied.
+- One frame at a time per host, serialised on the render worker. There is no
+  in-flight cancellation, and the deadline is wall-clock around the render
+  thread, not a GPU-level timeout.
+- There is no authentication. The trust boundary is the local process that
+  launched the host on its own stdin/stdout; the server is not a remote control
+  plane and is not safe to expose to another user or the network.
 - The output directory is not cleaned up; evidence files accumulate by design.
   A default private directory is therefore one per launch, and old ones are left
   for the operator to remove.
 - MCP clients differ in how they display multiple text blocks; both the summary
   and the serialized JSON are provided so either style works.
 
-## Intended path to multi-session APIs
+## What this slice establishes, and what stays open
 
-The single-shot tool is the smallest slice that proves the transport and the
-renderer integration. The intended growth, when the M1 client has a session
-layer worth driving, is:
+Established by this slice: independent per-controller hosts; one bounded
+session per host with typed open/state/input/frame/close; opaque launch and
+session ids; a deterministic fixture input with a per-session screenshot; a
+process-level test of two concurrent hosts, isolation, and kill/relaunch.
 
-1. **Session registry.** A process-level table keyed by a server-generated
-   session id, holding a state machine (`starting`, `ready`, `closed`, `failed`),
-   a bounded inbound queue, and a fixed-capability descriptor. No MCP caller
-   input is ever interpreted as a command line, address or credential.
-2. **Session tools.** `session_open` (arguments: a fixed target enum such as the
-   local synthetic fixture, plus bounded options), `session_status`,
-   `session_send` (bounded structured message type, not raw bytes or a path),
-   `session_close`, `session_list`. Each returns structured state, never a
-   free-form shell or filesystem handle.
-3. **Per-session workers and real cancellation.** Move each session onto its own
-   supervised worker so a stuck session can be killed and reported, instead of
-   the current abandoned-thread compromise. Map `notifications/cancelled` to
-   worker shutdown.
-4. **Bounded event reporting.** Long-running sessions would emit
-   `notifications/message` or resource updates for lifecycle and log events,
-   with rate limits and a fixed event schema, so an agent can observe without a
-   polling loop.
-5. **Explicit non-goals, kept explicit.** This server stays local and opt-in.
-   It is not a remote control plane, not an authentication boundary, and not a
-   way around the M1 decision to connect only to external servers. Session
-   targets remain enumerated fixture-scoped values, and any future networked
-   target needs its own review, credentials handling and compatibility evidence.
+Still open, deliberately:
+
+1. **Per-session workers and real cancellation.** A session render still uses the
+   shared render worker. Mapping `notifications/cancelled` to worker shutdown is
+   the next step once there is a session worth cancelling.
+2. **Bounded event reporting.** Long-running sessions could emit
+   `notifications/message` or resource updates with rate limits and a fixed
+   schema, so an agent can observe without polling.
+3. **Session registry or hub.** Not built, and not wanted for this slice. A hub
+   would change the independence property the test proves and needs its own
+   design review; it is not a prerequisite for a controller host.
+4. **Non-fixture targets.** Any networked target needs its own review, credential
+   handling and compatibility evidence. This server stays local and opt-in, and
+   nothing here changes the M1 decision to connect only to external servers.

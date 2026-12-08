@@ -3,9 +3,15 @@
 //! The transport is newline-delimited JSON: one message per line in, one message
 //! per line out. Stdout carries protocol messages only; diagnostics belong on
 //! stderr. The server implements the `initialize` / `tools/list` / `tools/call`
-//! / `ping` subset of MCP `2025-06-18` needed by a local agent-driven smoke test,
-//! and it exposes a single tool whose arguments are a scene enum and a bounded
-//! image size. No argument selects a command, path, URL or socket.
+//! / `ping` subset of MCP `2025-06-18` needed by a local agent-driven smoke test.
+//!
+//! One server process is one host, and a controller launches its own host on its
+//! own stdio. That is how independent controllers stay independent: there is no
+//! hub, no shared registry and no network, only this process's session slot. The
+//! tools are the stateless `render_scene` smoke and five typed session messages
+//! (`session_open`, `session_state`, `session_input`, `session_frame`,
+//! `session_close`) over the fixed synthetic fixture. No argument selects a
+//! command, path, URL, socket, target or credential.
 
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc;
@@ -16,7 +22,9 @@ use serde_json::{Map, Value, json};
 
 use crate::base64;
 use crate::output::{OutputDir, OutputSink};
-use crate::render_slice::{self, SceneKind};
+use crate::render_slice::{self, RenderOutcome, SceneKind};
+use crate::scene::Scene;
+use crate::session::{self, HostSessions};
 
 /// MCP revision this server implements.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -27,11 +35,13 @@ pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "Local, opt-in MCP over stdio for Lithicraft's \
-    synthetic render smoke slice. It renders the client's two synthetic scenes \
-    through the real wgpu/Metal renderer and returns a PNG plus structured \
-    result. There is no network access, game server, player identity, stock \
-    asset or Bedrock compatibility claim; tool inputs are limited to a scene \
-    name and a bounded image size.";
+    synthetic render smoke slice. One server process is one controller host: it \
+    exposes the stateless `render_scene` tool and one bounded synthetic-fixture \
+    session (`session_open`, `session_state`, `session_input`, `session_frame`, \
+    `session_close`). Both render through the client's real wgpu/Metal renderer \
+    and return a PNG plus structured result. There is no network access, game \
+    server, shared world, player identity, stock asset or Bedrock compatibility \
+    claim; inputs are a scene or slab choice and a bounded image size.";
 
 /// Server-side configuration, fixed by the operator's command line at startup.
 /// Nothing here can be set by an MCP caller.
@@ -57,19 +67,23 @@ impl Default for Options {
     }
 }
 
-/// Counters for one serving session, returned when stdin closes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Counters for one serving host, returned when stdin closes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
+    pub launch_id: String,
     pub requests: u64,
     pub notifications: u64,
     pub oversized_lines: u64,
 }
 
+/// Everything one host process owns: handshake flags, render bookkeeping and
+/// the single bounded controller session.
 #[derive(Default)]
-struct Session {
+struct ServerState {
     initialized: bool,
     renders: u64,
     render_stuck: bool,
+    host: HostSessions,
 }
 
 /// Serves MCP on `input`/`output` until `input` reaches EOF.
@@ -82,7 +96,7 @@ pub fn serve(
     // directory that cannot be created is a startup failure, not a per-call one.
     let output_sink = OutputSink::prepare(options.out_dir.clone())
         .context("preparing the PNG output directory")?;
-    let mut session = Session::default();
+    let mut state = ServerState::default();
     let mut report = Report::default();
     loop {
         let line = read_line(input, options.max_request_bytes).context("reading stdin")?;
@@ -102,7 +116,7 @@ pub fn serve(
                 if bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                match dispatch(&bytes, &mut session, options, &output_sink) {
+                match dispatch(&bytes, &mut state, options, &output_sink) {
                     Some(response) => {
                         report.requests += 1;
                         write_message(output, &response).context("writing response")?;
@@ -113,6 +127,7 @@ pub fn serve(
         }
     }
     output.flush().context("flushing stdout")?;
+    report.launch_id = state.host.launch_id().to_owned();
     Ok(report)
 }
 
@@ -193,7 +208,7 @@ fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
 /// is written back.
 fn dispatch(
     line: &[u8],
-    session: &mut Session,
+    state: &mut ServerState,
     options: &Options,
     output_sink: &OutputSink,
 ) -> Option<Value> {
@@ -233,11 +248,11 @@ fn dispatch(
     // Notifications never get a response, however malformed the contents.
     let Some(id) = id else {
         if method == "notifications/initialized" {
-            session.initialized = true;
+            state.initialized = true;
         }
         return None;
     };
-    if method != "initialize" && method != "ping" && !session.initialized {
+    if method != "initialize" && method != "ping" && !state.initialized {
         return Some(error_response(
             id,
             -32002,
@@ -245,13 +260,13 @@ fn dispatch(
         ));
     }
     match method {
-        "initialize" => Some(match initialize(session, &params) {
+        "initialize" => Some(match initialize(state, &params) {
             Ok(result) => success_response(id, result),
             Err(message) => error_response(id, -32602, message),
         }),
         "ping" => Some(success_response(id, json!({}))),
         "tools/list" => Some(success_response(id, tools())),
-        "tools/call" => Some(match call_tool(session, &params, options, output_sink) {
+        "tools/call" => Some(match call_tool(state, &params, options, output_sink) {
             Ok(result) => success_response(id, result),
             Err(CallError::Protocol(message)) => error_response(id, -32602, message),
             Err(CallError::Tool(message)) => success_response(id, tool_error(&message)),
@@ -264,7 +279,7 @@ fn dispatch(
     }
 }
 
-fn initialize(session: &mut Session, params: &Value) -> Result<Value, String> {
+fn initialize(state: &mut ServerState, params: &Value) -> Result<Value, String> {
     if !params.is_object() && !params.is_null() {
         return Err("initialize params must be an object".to_owned());
     }
@@ -279,7 +294,7 @@ fn initialize(session: &mut Session, params: &Value) -> Result<Value, String> {
     } else {
         PROTOCOL_VERSION
     };
-    session.initialized = true;
+    state.initialized = true;
     Ok(json!({
         "protocolVersion": negotiated,
         "capabilities": { "tools": { "listChanged": false } },
@@ -290,7 +305,19 @@ fn initialize(session: &mut Session, params: &Value) -> Result<Value, String> {
 
 fn tools() -> Value {
     json!({
-        "tools": [{
+        "tools": [
+            render_scene_tool(),
+            session_open_tool(),
+            session_state_tool(),
+            session_input_tool(),
+            session_frame_tool(),
+            session_close_tool(),
+        ]
+    })
+}
+
+fn render_scene_tool() -> Value {
+    json!({
             "name": "render_scene",
             "title": "Render a synthetic Lithicraft scene",
             "description": "Renders one of Lithicraft's two existing synthetic smoke scenes through the client's own wgpu/Metal renderer and returns the PNG plus a structured result. Local and opt-in: the only inputs are a scene name (an enum) and a bounded image size; there is no command, path, URL or network option.",
@@ -359,7 +386,194 @@ fn tools() -> Value {
                 ]
             },
             "annotations": { "destructiveHint": false, "openWorldHint": false }
-        }]
+    })
+}
+
+fn session_state_properties() -> Map<String, Value> {
+    let mut properties = Map::new();
+    properties.insert(
+        "launch_id".to_owned(),
+        json!({ "type": "string", "description": "Opaque per-host launch id; compare it, do not parse it." }),
+    );
+    properties.insert(
+        "session_id".to_owned(),
+        json!({ "type": ["string", "null"], "description": "Opaque session id, or null when no session exists." }),
+    );
+    properties.insert(
+        "state".to_owned(),
+        json!({ "type": "string", "enum": ["none", "open", "closed"] }),
+    );
+    properties.insert(
+        "target".to_owned(),
+        json!({ "type": "string", "enum": [session::TARGET] }),
+    );
+    properties.insert(
+        "marker_slab".to_owned(),
+        json!({ "type": ["integer", "null"], "description": "Index of the fixture slab carrying the marker." }),
+    );
+    properties.insert("revision".to_owned(), json!({ "type": "integer" }));
+    properties.insert("frames".to_owned(), json!({ "type": "integer" }));
+    properties
+}
+
+fn session_state_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": session_state_properties(),
+        "required": [
+            "launch_id", "session_id", "state", "target",
+            "marker_slab", "revision", "frames"
+        ]
+    })
+}
+
+fn session_frame_output_schema() -> Value {
+    let mut properties = session_state_properties();
+    for (key, value) in [
+        ("ok", json!({ "type": "boolean" })),
+        ("width", json!({ "type": "integer" })),
+        ("height", json!({ "type": "integer" })),
+        ("adapter", json!({ "type": "string" })),
+        ("backend", json!({ "type": "string" })),
+        ("marker_pixels", json!({ "type": "integer" })),
+        (
+            "marker_bbox",
+            json!({
+                "type": ["object", "null"],
+                "properties": {
+                    "min_x": { "type": "integer" },
+                    "min_y": { "type": "integer" },
+                    "max_x": { "type": "integer" },
+                    "max_y": { "type": "integer" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" }
+                }
+            }),
+        ),
+        (
+            "self_check",
+            json!({ "type": "string", "enum": ["passed"] }),
+        ),
+        ("mesh_vertices", json!({ "type": "integer" })),
+        ("mesh_triangles", json!({ "type": "integer" })),
+        ("png_bytes", json!({ "type": "integer" })),
+        ("png_base64_bytes", json!({ "type": "integer" })),
+        ("png_fnv1a64", json!({ "type": "string" })),
+        ("saved_path", json!({ "type": ["string", "null"] })),
+        ("save_error", json!({ "type": ["string", "null"] })),
+        ("duration_ms", json!({ "type": "integer" })),
+    ] {
+        properties.insert(key.to_owned(), value);
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": [
+            "ok", "launch_id", "session_id", "state", "target",
+            "marker_slab", "revision", "frames", "width", "height",
+            "adapter", "backend", "marker_pixels", "marker_bbox",
+            "self_check", "mesh_vertices", "mesh_triangles", "png_bytes",
+            "png_base64_bytes", "png_fnv1a64", "saved_path", "save_error",
+            "duration_ms"
+        ]
+    })
+}
+
+fn session_open_tool() -> Value {
+    json!({
+        "name": "session_open",
+        "title": "Open this host's synthetic-fixture session",
+        "description": "Opens the one bounded controller session this stdio host owns. The host is this process only: there is no shared world, hub or network. The target is fixed (the synthetic render fixture); this tool takes no address, path, command or credential. Returns opaque launch and session ids plus the typed state.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        },
+        "outputSchema": session_state_output_schema(),
+        "annotations": { "destructiveHint": false, "openWorldHint": false }
+    })
+}
+
+fn session_state_tool() -> Value {
+    json!({
+        "name": "session_state",
+        "title": "Read this host's session state",
+        "description": "Reports the single session slot of this stdio host: none, open or closed; the opaque launch and session ids; the selected marker slab; the number of accepted inputs and of completed frames. It reads state and changes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        },
+        "outputSchema": session_state_output_schema(),
+        "annotations": { "destructiveHint": false, "openWorldHint": false, "readOnlyHint": true }
+    })
+}
+
+fn session_input_tool() -> Value {
+    json!({
+        "name": "session_input",
+        "title": "Type a bounded input into the session",
+        "description": "Applies one typed input to the open session: which slab of the fixed synthetic fixture carries the marker (0 through the last slab). The scene stays deterministic and the marker keeps the default colour, so the renderer's own marker check still applies. No raw bytes, arbitrary geometry, command, path, address or credential.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "marker_slab": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": session::marker_slab_count().saturating_sub(1),
+                    "description": "Index of the fixture slab that should carry the marker."
+                }
+            },
+            "required": ["marker_slab"],
+            "additionalProperties": false
+        },
+        "outputSchema": session_state_output_schema(),
+        "annotations": { "destructiveHint": false, "openWorldHint": false }
+    })
+}
+
+fn session_frame_tool() -> Value {
+    json!({
+        "name": "session_frame",
+        "title": "Render this session's fixture frame",
+        "description": "Renders the open session's deterministic fixture viewpoint through the client's own wgpu/Metal renderer and returns the PNG plus typed session state. The screenshot is per session: the evidence file name carries the opaque launch and session ids. Only a bounded image size can be chosen.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "width": {
+                    "type": "integer",
+                    "minimum": render_slice::MIN_WIDTH,
+                    "maximum": render_slice::MAX_WIDTH,
+                    "default": render_slice::DEFAULT_WIDTH,
+                    "description": "Render width in pixels."
+                },
+                "height": {
+                    "type": "integer",
+                    "minimum": render_slice::MIN_HEIGHT,
+                    "maximum": render_slice::MAX_HEIGHT,
+                    "default": render_slice::DEFAULT_HEIGHT,
+                    "description": "Render height in pixels."
+                }
+            },
+            "additionalProperties": false
+        },
+        "outputSchema": session_frame_output_schema(),
+        "annotations": { "destructiveHint": false, "openWorldHint": false }
+    })
+}
+
+fn session_close_tool() -> Value {
+    json!({
+        "name": "session_close",
+        "title": "Close this host's session",
+        "description": "Closes the open session. The host keeps the closed state until session_open starts a new session with a fresh opaque id in the same launch. Closing when nothing is open is an error, not a silent no-op.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        },
+        "outputSchema": session_state_output_schema(),
+        "annotations": { "destructiveHint": false, "openWorldHint": false }
     })
 }
 
@@ -374,7 +588,7 @@ enum CallError {
 }
 
 fn call_tool(
-    session: &mut Session,
+    state: &mut ServerState,
     params: &Value,
     options: &Options,
     output_sink: &OutputSink,
@@ -386,11 +600,6 @@ fn call_tool(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| CallError::Protocol("tools/call params.name must be a string".to_owned()))?;
-    if name != "render_scene" {
-        return Err(CallError::Protocol(format!(
-            "unknown tool {name:?}; this server exposes only `render_scene`"
-        )));
-    }
     let arguments = match params.get("arguments") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
@@ -400,13 +609,62 @@ fn call_tool(
             ));
         }
     };
+    match name {
+        "render_scene" => render_scene_call(state, &arguments, options, output_sink),
+        "session_open" => {
+            reject_unknown(&arguments, &[], "session_open accepts no arguments")?;
+            state_tool_result(state.host.open().map_err(CallError::Tool)?)
+        }
+        "session_state" => {
+            reject_unknown(&arguments, &[], "session_state accepts no arguments")?;
+            state_tool_result(state.host.state_document())
+        }
+        "session_input" => {
+            reject_unknown(
+                &arguments,
+                &["marker_slab"],
+                "session_input accepts only `marker_slab`",
+            )?;
+            let marker_slab = marker_slab_argument(&arguments)?;
+            state_tool_result(state.host.input(marker_slab).map_err(CallError::Tool)?)
+        }
+        "session_frame" => session_frame_call(state, &arguments, options, output_sink),
+        "session_close" => {
+            reject_unknown(&arguments, &[], "session_close accepts no arguments")?;
+            state_tool_result(state.host.close().map_err(CallError::Tool)?)
+        }
+        other => Err(CallError::Protocol(format!(
+            "unknown tool {other:?}; this server exposes `render_scene`, `session_open`, `session_state`, `session_input`, `session_frame` and `session_close`"
+        ))),
+    }
+}
+
+fn reject_unknown(
+    arguments: &Map<String, Value>,
+    allowed: &[&str],
+    detail: &str,
+) -> Result<(), CallError> {
     for key in arguments.keys() {
-        if !matches!(key.as_str(), "scene" | "width" | "height") {
+        if !allowed.contains(&key.as_str()) {
             return Err(CallError::Protocol(format!(
-                "unknown argument {key:?}; render_scene accepts only `scene`, `width` and `height`"
+                "unknown argument {key:?}; {detail}"
             )));
         }
     }
+    Ok(())
+}
+
+fn render_scene_call(
+    state: &mut ServerState,
+    arguments: &Map<String, Value>,
+    options: &Options,
+    output_sink: &OutputSink,
+) -> Result<Value, CallError> {
+    reject_unknown(
+        arguments,
+        &["scene", "width", "height"],
+        "render_scene accepts only `scene`, `width` and `height`",
+    )?;
     let scene_name = arguments
         .get("scene")
         .and_then(Value::as_str)
@@ -420,20 +678,50 @@ fn call_tool(
         ))
     })?;
     let width = bounded_size(
-        &arguments,
+        arguments,
         "width",
         render_slice::DEFAULT_WIDTH,
         render_slice::MIN_WIDTH,
         render_slice::MAX_WIDTH,
     )?;
     let height = bounded_size(
-        &arguments,
+        arguments,
         "height",
         render_slice::DEFAULT_HEIGHT,
         render_slice::MIN_HEIGHT,
         render_slice::MAX_HEIGHT,
     )?;
-    render_result(session, options, output_sink, kind, width, height)
+    render_result(state, options, output_sink, kind, width, height)
+}
+
+fn marker_slab_argument(arguments: &Map<String, Value>) -> Result<u8, CallError> {
+    let Some(value) = arguments.get("marker_slab") else {
+        return Err(CallError::Protocol(
+            "arguments.marker_slab is required and must be an integer".to_owned(),
+        ));
+    };
+    let number = integer_value(value, "marker_slab")?;
+    let max = u64::from(session::marker_slab_count().saturating_sub(1));
+    if number > max {
+        return Err(CallError::Protocol(format!(
+            "arguments.marker_slab must be between 0 and {max}, got {number}"
+        )));
+    }
+    Ok(number as u8)
+}
+
+fn integer_value(value: &Value, key: &str) -> Result<u64, CallError> {
+    value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| *number >= 0.0 && number.fract() == 0.0)
+                .map(|number| number as u64)
+        })
+        .ok_or_else(|| {
+            CallError::Protocol(format!("arguments.{key} must be a non-negative integer"))
+        })
 }
 
 fn bounded_size(
@@ -446,17 +734,7 @@ fn bounded_size(
     let Some(value) = arguments.get(key) else {
         return Ok(default);
     };
-    let number = value
-        .as_u64()
-        .or_else(|| {
-            value
-                .as_f64()
-                .filter(|number| *number >= 0.0 && number.fract() == 0.0)
-                .map(|number| number as u64)
-        })
-        .ok_or_else(|| {
-            CallError::Protocol(format!("arguments.{key} must be a non-negative integer"))
-        })?;
+    let number = integer_value(value, key)?;
     if number < u64::from(min) || number > u64::from(max) {
         return Err(CallError::Protocol(format!(
             "arguments.{key} must be between {min} and {max}, got {number}"
@@ -466,37 +744,18 @@ fn bounded_size(
 }
 
 fn render_result(
-    session: &mut Session,
+    state: &mut ServerState,
     options: &Options,
     output_sink: &OutputSink,
     kind: SceneKind,
     width: u32,
     height: u32,
 ) -> Result<Value, CallError> {
-    if session.render_stuck {
-        return Err(CallError::Tool(
-            "a previous render exceeded its deadline and could not be cancelled; restart the MCP server before rendering again"
-                .to_owned(),
-        ));
-    }
-    let outcome = match run_worker(options.call_timeout, move || {
-        render_slice::render(kind, width, height).map_err(|error| format!("{error:#}"))
-    }) {
-        Ok(outcome) => outcome,
-        Err(WorkerError::Timeout) => {
-            session.render_stuck = true;
-            return Err(CallError::Tool(format!(
-                "render did not finish within the {:?} deadline; the worker thread was abandoned",
-                options.call_timeout
-            )));
-        }
-        Err(WorkerError::Failed(message)) => return Err(CallError::Tool(message)),
-    };
-
-    session.renders += 1;
-    let sequence = session.renders;
+    let outcome = execute_render(state, options, kind.build(), kind.name(), width, height)?;
+    state.renders += 1;
+    let sequence = state.renders;
     let (saved_path, save_error) = match output_sink.save(
-        outcome.scene.name(),
+        kind.name(),
         outcome.width,
         outcome.height,
         sequence,
@@ -505,13 +764,156 @@ fn render_result(
         Ok(path) => (Some(path.display().to_string()), None),
         Err(message) => (None, Some(message)),
     };
-    let encoded = base64::encode(&outcome.png);
+    let encoded = encode_inline(&outcome.png)?;
+    let mut structured = Map::new();
+    structured.insert("ok".to_owned(), json!(true));
+    structured.insert("scene".to_owned(), json!(kind.name()));
+    structured.extend(render_measurements(&outcome, encoded.len()));
+    structured.insert("saved_path".to_owned(), json!(saved_path));
+    structured.insert("save_error".to_owned(), json!(save_error));
+    let structured = Value::Object(structured);
+    let destination = match structured["saved_path"].as_str() {
+        Some(path) => format!("; saved to {path}"),
+        None => format!(
+            "; not saved ({})",
+            structured["save_error"].as_str().unwrap_or("no path")
+        ),
+    };
+    let summary = format!(
+        "rendered scene `{}` at {}x{} on {} ({}) in {} ms; marker {} px; PNG {} bytes{}",
+        kind.name(),
+        outcome.width,
+        outcome.height,
+        outcome.adapter,
+        outcome.backend,
+        outcome.elapsed.as_millis(),
+        outcome.stats.count,
+        outcome.png.len(),
+        destination
+    );
+    Ok(image_tool_result(structured, encoded, summary))
+}
+
+fn session_frame_call(
+    state: &mut ServerState,
+    arguments: &Map<String, Value>,
+    options: &Options,
+    output_sink: &OutputSink,
+) -> Result<Value, CallError> {
+    reject_unknown(
+        arguments,
+        &["width", "height"],
+        "session_frame accepts only `width` and `height`",
+    )?;
+    let width = bounded_size(
+        arguments,
+        "width",
+        render_slice::DEFAULT_WIDTH,
+        render_slice::MIN_WIDTH,
+        render_slice::MAX_WIDTH,
+    )?;
+    let height = bounded_size(
+        arguments,
+        "height",
+        render_slice::DEFAULT_HEIGHT,
+        render_slice::MIN_HEIGHT,
+        render_slice::MAX_HEIGHT,
+    )?;
+    let frame = state.host.begin_frame().map_err(CallError::Tool)?;
+    let label = format!("fixture slab {}", frame.marker_slab);
+    let scene = session::scene_for_marker_slab(frame.marker_slab);
+    let outcome = execute_render(state, options, scene, &label, width, height)?;
+    let (saved_path, save_error) = match output_sink.save_session_frame(
+        state.host.launch_id(),
+        &frame.session_id,
+        frame.marker_slab,
+        outcome.width,
+        outcome.height,
+        frame.frames + 1,
+        &outcome.png,
+    ) {
+        Ok(path) => (Some(path.display().to_string()), None),
+        Err(message) => (None, Some(message)),
+    };
+    let encoded = encode_inline(&outcome.png)?;
+    let session_document = state
+        .host
+        .complete_frame(&frame.session_id)
+        .map_err(CallError::Tool)?;
+    let mut structured = session_document.as_object().cloned().unwrap_or_default();
+    structured.insert("ok".to_owned(), json!(true));
+    structured.extend(render_measurements(&outcome, encoded.len()));
+    structured.insert("saved_path".to_owned(), json!(saved_path));
+    structured.insert("save_error".to_owned(), json!(save_error));
+    let structured = Value::Object(structured);
+    let destination = match structured["saved_path"].as_str() {
+        Some(path) => format!("; saved to {path}"),
+        None => format!(
+            "; not saved ({})",
+            structured["save_error"].as_str().unwrap_or("no path")
+        ),
+    };
+    let summary = format!(
+        "session {} frame on fixture slab {} at {}x{} on {} ({}) in {} ms; marker {} px; PNG {} bytes{}",
+        frame.session_id,
+        frame.marker_slab,
+        outcome.width,
+        outcome.height,
+        outcome.adapter,
+        outcome.backend,
+        outcome.elapsed.as_millis(),
+        outcome.stats.count,
+        outcome.png.len(),
+        destination
+    );
+    Ok(image_tool_result(structured, encoded, summary))
+}
+
+/// Runs one render on its worker thread under the operator's deadline.
+fn execute_render(
+    state: &mut ServerState,
+    options: &Options,
+    scene: Scene,
+    label: &str,
+    width: u32,
+    height: u32,
+) -> Result<RenderOutcome, CallError> {
+    if state.render_stuck {
+        return Err(CallError::Tool(
+            "a previous render exceeded its deadline and could not be cancelled; restart the MCP server before rendering again"
+                .to_owned(),
+        ));
+    }
+    let label = label.to_owned();
+    match run_worker(options.call_timeout, move || {
+        render_slice::render_scene(&scene, &label, width, height)
+            .map_err(|error| format!("{error:#}"))
+    }) {
+        Ok(outcome) => Ok(outcome),
+        Err(WorkerError::Timeout) => {
+            state.render_stuck = true;
+            Err(CallError::Tool(format!(
+                "render did not finish within the {:?} deadline; the worker thread was abandoned",
+                options.call_timeout
+            )))
+        }
+        Err(WorkerError::Failed(message)) => Err(CallError::Tool(message)),
+    }
+}
+
+fn encode_inline(png: &[u8]) -> Result<String, CallError> {
+    let encoded = base64::encode(png);
     if encoded.len() > MAX_RESPONSE_BYTES / 2 {
         return Err(CallError::Tool(format!(
             "encoded PNG is {} bytes, above the inline image limit",
             encoded.len()
         )));
     }
+    Ok(encoded)
+}
+
+/// Measurement fields shared by `render_scene` and `session_frame`.
+fn render_measurements(outcome: &RenderOutcome, encoded_len: usize) -> Map<String, Value> {
     let marker_bbox = outcome.stats.bbox.map(|bbox| {
         json!({
             "min_x": bbox.min_x,
@@ -522,55 +924,63 @@ fn render_result(
             "height": bbox.height(),
         })
     });
-    let structured = json!({
-        "ok": true,
-        "scene": outcome.scene.name(),
-        "width": outcome.width,
-        "height": outcome.height,
-        "adapter": outcome.adapter,
-        "backend": outcome.backend,
-        "marker_pixels": outcome.stats.count,
-        "marker_bbox": marker_bbox,
-        "self_check": "passed",
-        "mesh_vertices": outcome.vertices,
-        "mesh_triangles": outcome.triangles,
-        "png_bytes": outcome.png.len(),
-        "png_base64_bytes": encoded.len(),
-        "png_fnv1a64": format!("{:016x}", fnv1a64(&outcome.png)),
-        "saved_path": saved_path,
-        "save_error": save_error,
-        "duration_ms": outcome.elapsed.as_millis() as u64,
-    });
-    let destination = match structured["saved_path"].as_str() {
-        Some(path) => format!("; saved to {path}"),
-        None => format!(
-            "; not saved ({})",
-            structured["save_error"].as_str().unwrap_or("no path")
-        ),
+    let mut fields = Map::new();
+    fields.insert("width".to_owned(), json!(outcome.width));
+    fields.insert("height".to_owned(), json!(outcome.height));
+    fields.insert("adapter".to_owned(), json!(outcome.adapter));
+    fields.insert("backend".to_owned(), json!(outcome.backend));
+    fields.insert("marker_pixels".to_owned(), json!(outcome.stats.count));
+    fields.insert("marker_bbox".to_owned(), json!(marker_bbox));
+    fields.insert("self_check".to_owned(), json!("passed"));
+    fields.insert("mesh_vertices".to_owned(), json!(outcome.vertices));
+    fields.insert("mesh_triangles".to_owned(), json!(outcome.triangles));
+    fields.insert("png_bytes".to_owned(), json!(outcome.png.len()));
+    fields.insert("png_base64_bytes".to_owned(), json!(encoded_len));
+    fields.insert(
+        "png_fnv1a64".to_owned(),
+        json!(format!("{:016x}", fnv1a64(&outcome.png))),
+    );
+    fields.insert(
+        "duration_ms".to_owned(),
+        json!(outcome.elapsed.as_millis() as u64),
+    );
+    fields
+}
+
+fn state_tool_result(document: Value) -> Result<Value, CallError> {
+    let marker_slab = match document["marker_slab"].as_u64() {
+        Some(slab) => slab.to_string(),
+        None => "none".to_owned(),
     };
     let summary = format!(
-        "rendered scene `{}` at {}x{} on {} ({}) in {} ms; marker {} px; PNG {} bytes{}",
-        outcome.scene.name(),
-        outcome.width,
-        outcome.height,
-        outcome.adapter,
-        outcome.backend,
-        outcome.elapsed.as_millis(),
-        outcome.stats.count,
-        outcome.png.len(),
-        destination
+        "session {} on {}: state {}, marker slab {}, revision {}, frames {}",
+        document["session_id"].as_str().unwrap_or("none"),
+        document["target"].as_str().unwrap_or(session::TARGET),
+        document["state"].as_str().unwrap_or("unknown"),
+        marker_slab,
+        document["revision"].as_u64().unwrap_or(0),
+        document["frames"].as_u64().unwrap_or(0),
     );
-    // The spec asks tools with an `outputSchema` to also serialize the
-    // structured result into a text block for older clients.
-    let structured_text = structured.to_string();
     Ok(json!({
         "content": [
             { "type": "text", "text": summary },
-            { "type": "text", "text": structured_text },
+            { "type": "text", "text": document.to_string() },
+        ],
+        "structuredContent": document
+    }))
+}
+
+/// Tools with an `outputSchema` also serialize the structured result into a
+/// text block for older clients.
+fn image_tool_result(structured: Value, encoded: String, summary: String) -> Value {
+    json!({
+        "content": [
+            { "type": "text", "text": summary },
+            { "type": "text", "text": structured.to_string() },
             { "type": "image", "data": encoded, "mimeType": "image/png" }
         ],
         "structuredContent": structured
-    }))
+    })
 }
 
 /// FNV-1a 64-bit, reported so runs can be compared without shipping a hash
@@ -686,9 +1096,23 @@ mod tests {
 
         let list = &messages[1];
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 1);
-        let tool = &tools[0];
-        assert_eq!(tool["name"], "render_scene");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "render_scene",
+                "session_open",
+                "session_state",
+                "session_input",
+                "session_frame",
+                "session_close"
+            ]
+        );
+
+        let tool = tool_by_name(tools, "render_scene");
         assert!(
             tool["description"]
                 .as_str()
@@ -713,7 +1137,158 @@ mod tests {
         assert_eq!(properties["width"]["minimum"], render_slice::MIN_WIDTH);
         assert_eq!(properties["height"]["maximum"], render_slice::MAX_HEIGHT);
 
+        // Every session tool is closed, and none accepts a target, command,
+        // path, address or credential. The session target is an output value.
+        for name in [
+            "session_open",
+            "session_state",
+            "session_input",
+            "session_frame",
+            "session_close",
+        ] {
+            let tool = tool_by_name(tools, name);
+            let input = &tool["inputSchema"];
+            assert_eq!(input["additionalProperties"], false, "{name}");
+            let properties = input["properties"].as_object().expect("input properties");
+            for forbidden in [
+                "command", "args", "path", "url", "host", "port", "target", "token", "username",
+                "password",
+            ] {
+                assert!(
+                    properties.get(forbidden).is_none(),
+                    "{name} input schema exposes {forbidden}"
+                );
+            }
+            let output = tool["outputSchema"]["properties"]
+                .as_object()
+                .expect("output properties");
+            assert_eq!(output["target"]["enum"], json!([session::TARGET]), "{name}");
+        }
+        let input = &tool_by_name(tools, "session_input")["inputSchema"];
+        assert_eq!(input["required"], json!(["marker_slab"]));
+        assert_eq!(input["properties"]["marker_slab"]["minimum"], 0);
+        assert_eq!(
+            input["properties"]["marker_slab"]["maximum"],
+            session::marker_slab_count() - 1
+        );
+        let frame_input = &tool_by_name(tools, "session_frame")["inputSchema"];
+        let frame_keys: Vec<&str> = frame_input["properties"]
+            .as_object()
+            .expect("frame properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(frame_keys, ["height", "width"]);
+
         assert_eq!(messages[2]["result"], json!({}));
+    }
+
+    fn tool_by_name<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no tool named {name}"))
+    }
+
+    fn tool_call(id: u64, name: &str, arguments: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{arguments}}}}}"#
+        )
+    }
+
+    #[test]
+    fn session_tools_report_typed_state_and_refuse_misuse_without_a_render() {
+        let started = Instant::now();
+        let input = format!(
+            "{INITIALIZE}\n{INITIALIZED}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            tool_call(2, "session_state", "{}"),
+            tool_call(3, "session_frame", "{}"),
+            tool_call(4, "session_input", r#"{"marker_slab":0}"#),
+            tool_call(5, "session_close", "{}"),
+            tool_call(6, "session_open", "{}"),
+            tool_call(7, "session_open", "{}"),
+            tool_call(8, "session_input", r#"{"marker_slab":4}"#),
+            tool_call(9, "session_input", r#"{"marker_slab":0}"#),
+            tool_call(
+                10,
+                "session_input",
+                r#"{"marker_slab":1,"command":"echo hi"}"#
+            ),
+            tool_call(11, "session_state", "{}"),
+            tool_call(12, "session_close", "{}"),
+            tool_call(13, "session_frame", "{}"),
+            tool_call(14, "session_open", "{}"),
+        );
+        let (messages, _) = run(&input, &options());
+        assert_eq!(messages.len(), 14);
+
+        let none = &messages[1]["result"]["structuredContent"];
+        assert_eq!(none["state"], "none");
+        assert_eq!(none["session_id"], Value::Null);
+        assert_eq!(none["target"], session::TARGET);
+
+        for index in [2, 3, 4] {
+            assert_eq!(
+                messages[index]["result"]["isError"], true,
+                "message {index}"
+            );
+        }
+
+        let opened = &messages[5]["result"]["structuredContent"];
+        assert_eq!(opened["state"], "open");
+        assert_eq!(opened["revision"], 0);
+        assert_eq!(opened["frames"], 0);
+        assert_eq!(
+            opened["marker_slab"].as_u64(),
+            Some(u64::from(session::default_marker_slab()))
+        );
+        let launch_id = opened["launch_id"].as_str().expect("launch id");
+        assert_eq!(launch_id.len(), 16);
+        let first_session = opened["session_id"].as_str().expect("session id");
+        assert_eq!(first_session.len(), 16);
+        assert_ne!(first_session, launch_id);
+        assert_eq!(messages[6]["result"]["isError"], true, "second open");
+
+        assert_eq!(messages[7]["error"]["code"], -32602);
+        assert!(
+            messages[7]["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("marker_slab"))
+        );
+
+        let changed = &messages[8]["result"]["structuredContent"];
+        assert_eq!(changed["marker_slab"], 0);
+        assert_eq!(changed["revision"], 1);
+        assert_eq!(changed["frames"], 0);
+
+        assert_eq!(messages[9]["error"]["code"], -32602);
+        assert!(
+            messages[9]["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("unknown argument"))
+        );
+
+        let state = &messages[10]["result"]["structuredContent"];
+        assert_eq!(state["state"], "open");
+        assert_eq!(state["session_id"], first_session);
+        assert_eq!(state["marker_slab"], 0);
+        assert_eq!(state["revision"], 1);
+
+        let closed = &messages[11]["result"]["structuredContent"];
+        assert_eq!(closed["state"], "closed");
+        assert_eq!(closed["session_id"], first_session);
+        assert_eq!(messages[12]["result"]["isError"], true, "closed frame");
+
+        let reopened = &messages[13]["result"]["structuredContent"];
+        assert_eq!(reopened["state"], "open");
+        assert_eq!(reopened["launch_id"], launch_id);
+        assert_ne!(reopened["session_id"], first_session);
+        assert_eq!(reopened["revision"], 0);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "session state tools must not start a render"
+        );
     }
 
     #[test]

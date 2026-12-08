@@ -82,6 +82,24 @@ impl OutputSink {
         ))
     }
 
+    /// Path for one session frame. The launch and session ids are opaque and
+    /// server-chosen; they make two controllers' screenshots distinguishable
+    /// even when they share one operator directory.
+    fn session_path_for(
+        &self,
+        launch_id: &str,
+        session_id: &str,
+        marker_slab: u8,
+        width: u32,
+        height: u32,
+        frame_index: u64,
+    ) -> PathBuf {
+        self.directory().join(format!(
+            "render-{}-session-{launch_id}-{session_id}-slab{marker_slab}-{width}x{height}-frame-{frame_index:04}.png",
+            self.run_tag
+        ))
+    }
+
     /// Writes `png` to a fresh file, refusing to replace anything already there.
     ///
     /// `Err` carries a message naming the path and the reason; the caller reports
@@ -94,12 +112,39 @@ impl OutputSink {
         sequence: u64,
         png: &[u8],
     ) -> Result<PathBuf, String> {
+        let path = self.path_for(scene, width, height, sequence);
+        self.write_new(path, png)
+    }
+
+    /// Saves one session frame under a name carrying both opaque ids.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_session_frame(
+        &self,
+        launch_id: &str,
+        session_id: &str,
+        marker_slab: u8,
+        width: u32,
+        height: u32,
+        frame_index: u64,
+        png: &[u8],
+    ) -> Result<PathBuf, String> {
+        let path = self.session_path_for(
+            launch_id,
+            session_id,
+            marker_slab,
+            width,
+            height,
+            frame_index,
+        );
+        self.write_new(path, png)
+    }
+
+    fn write_new(&self, path: PathBuf, png: &[u8]) -> Result<PathBuf, String> {
         match &self.target {
             Target::Exact(directory) => std::fs::create_dir_all(directory)
                 .map_err(|error| format!("{}: {error}", directory.display()))?,
             Target::Private(directory) => verify_private_dir(directory)?,
         }
-        let path = self.path_for(scene, width, height, sequence);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -240,6 +285,27 @@ mod tests {
         );
         assert!(name.ends_with("-default-64x48-0001.png"), "{name}");
         assert_eq!(std::fs::read(&path).unwrap(), b"png-bytes");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn session_frames_carry_both_opaque_ids_and_do_not_collide() {
+        let (sink, directory) = exact_sink();
+        let first = sink
+            .save_session_frame("launch-a", "session-a", 0, 64, 48, 1, b"first")
+            .expect("first frame");
+        let second = sink
+            .save_session_frame("launch-a", "session-b", 3, 64, 48, 1, b"second")
+            .expect("second frame");
+        assert_ne!(first, second);
+        for (path, session) in [(&first, "session-a"), (&second, "session-b")] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.contains("-launch-a-"), "{name}");
+            assert!(name.contains(&format!("-{session}-")), "{name}");
+            assert!(name.ends_with("-64x48-frame-0001.png"), "{name}");
+        }
+        assert_eq!(std::fs::read(&first).unwrap(), b"first");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

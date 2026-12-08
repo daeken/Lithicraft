@@ -59,8 +59,8 @@ fn run() -> Result<ExitCode> {
             let mut output = stdout.lock();
             let report = mcp::serve(&mut input, &mut output, &options)?;
             eprintln!(
-                "lithicraft-mcp: served {} request(s), {} notification(s), {} oversized line(s)",
-                report.requests, report.notifications, report.oversized_lines
+                "lithicraft-mcp: launch {} served {} request(s), {} notification(s), {} oversized line(s)",
+                report.launch_id, report.requests, report.notifications, report.oversized_lines
             );
             Ok(ExitCode::SUCCESS)
         }
@@ -169,7 +169,8 @@ fn print_usage() {
     println!(
         "Lithicraft local MCP server for the synthetic render smoke slice\n\n\
          Usage: lithicraft-mcp [options]\n\n\
-         With no options, serves MCP (newline-delimited JSON-RPC 2.0) on stdio.\n\n\
+         With no options, serves MCP (newline-delimited JSON-RPC 2.0) on stdio.\n\
+         One process is one controller host with one bounded synthetic-fixture session.\n\n\
          Options:\n\
            --out-dir <path>          Where rendered PNGs are saved (default a fresh $TMPDIR/lithicraft-mcp-<pid>-<nonce>)\n\
            --timeout-seconds <n>     Per-render deadline, {MIN_TIMEOUT_SECONDS}..={MAX_TIMEOUT_SECONDS} (default {DEFAULT_TIMEOUT_SECONDS})\n\

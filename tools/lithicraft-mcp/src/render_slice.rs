@@ -65,7 +65,6 @@ impl SceneKind {
 
 /// Everything one successful smoke render produced, minus the output path.
 pub struct RenderOutcome {
-    pub scene: SceneKind,
     pub width: u32,
     pub height: u32,
     pub adapter: String,
@@ -78,16 +77,21 @@ pub struct RenderOutcome {
     pub elapsed: Duration,
 }
 
-/// Renders `kind` at `width`x`height` and runs the root's marker check.
+/// Renders one of the two named smoke scenes and runs the root's marker check.
+pub fn render(kind: SceneKind, width: u32, height: u32) -> Result<RenderOutcome> {
+    render_scene(&kind.build(), kind.name(), width, height)
+}
+
+/// Renders `scene` at `width`x`height` and runs the root's marker check.
 ///
+/// `label` names the scene in diagnostics only; it never selects geometry.
 /// Callers are expected to have already bounded the size; this still rejects
 /// zero-sized targets because the renderer cannot make an image from them.
-pub fn render(kind: SceneKind, width: u32, height: u32) -> Result<RenderOutcome> {
+pub fn render_scene(scene: &Scene, label: &str, width: u32, height: u32) -> Result<RenderOutcome> {
     ensure!(width > 0 && height > 0, "render size must be non-zero");
     let started = Instant::now();
 
-    let scene = kind.build();
-    let mesh = Mesh::from_scene(&scene);
+    let mesh = Mesh::from_scene(scene);
 
     // Same contract as the binary: geometry must cover exactly the scene data.
     let (mesh_min, mesh_max) = mesh.bounds().context("the scene produced no geometry")?;
@@ -114,8 +118,7 @@ pub fn render(kind: SceneKind, width: u32, height: u32) -> Result<RenderOutcome>
     let stats = pixels::marker_stats(&image, &signature);
     ensure!(
         stats.looks_like_marker(MIN_MARKER_PIXELS),
-        "marker check failed for the {} scene: expected at least {MIN_MARKER_PIXELS} pixels of {:?} in a compact patch, found {} with bbox {:?}",
-        kind.name(),
+        "marker check failed for the {label} scene: expected at least {MIN_MARKER_PIXELS} pixels of {:?} in a compact patch, found {} with bbox {:?}",
         scene.marker.color,
         stats.count,
         stats.bbox
@@ -123,7 +126,6 @@ pub fn render(kind: SceneKind, width: u32, height: u32) -> Result<RenderOutcome>
 
     let png = encode_png(&image)?;
     Ok(RenderOutcome {
-        scene: kind,
         width,
         height,
         adapter: gpu.adapter_info.name.clone(),
