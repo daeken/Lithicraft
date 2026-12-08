@@ -65,6 +65,27 @@
 //! camera math — not the delivery of physical key events by the windowing
 //! system.
 //!
+//! # Limits and exit status
+//!
+//! The window surface is only ever configured at an extent [`SurfaceBounds`]
+//! accepted: the device's `max_texture_dimension_2d` and this client's
+//! [`crate::window_limits::MAX_SURFACE_PIXELS`] budget are checked before every
+//! `configure` — the requested `--size`, the extent the window actually got,
+//! every resize, and the replay after an `Outdated` surface. A `--size` or
+//! resize past a limit is refused with the limit named, the last accepted extent
+//! and the layout that matches it stay drawn, and a later resize that fits
+//! recovers. A minimized (zero) window changes nothing. A request that keeps the
+//! physical extent still re-lays-out the menu, so a display scale change reaches
+//! the logical layout without touching the surface. A `Lost` surface is a
+//! terminal error: wgpu 30 asks for a new surface created over the window rather
+//! than a `configure`, which this run does not do.
+//!
+//! `--frames N` caps the redraws *handled*, not the frames presented, so a run
+//! with no desktop still ends; a capped run that presented no frame is a failure,
+//! as is any window, initialization or draw error. The event loop reports success
+//! when it exits, so the run keeps its first failure and returns it from [`run`]
+//! for the process exit status. An interactive close stays a clean exit.
+//!
 //! Nothing here opens a socket, reads game assets or imitates Bedrock JSON UI.
 
 use std::sync::Arc;
@@ -95,13 +116,21 @@ use crate::mesh::{FaceDir, Mesh, VoxelFace};
 use crate::render::{self, Camera, Gpu, Renderer};
 use crate::scene::{Marker, Scene as WorldScene};
 use crate::voxel_pick::{Ray, SolidVoxels, pick};
+use crate::window_limits::{
+    ExtentRejection, FrameLimit, ResizeDecision, SurfaceBounds, frame_limit,
+};
 
 /// Options for the menu window.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub title: String,
     pub size: (u32, u32),
-    /// Exit after this many presented frames; `0` keeps the window open.
+    /// Handle at most this many redraws, then exit; `0` keeps the window open.
+    ///
+    /// The count is redraws *attempted*, not frames presented, so a run whose
+    /// window is occluded — or whose session has no desktop — still ends. Such a
+    /// run exits nonzero rather than passing for one that drew; see
+    /// [`crate::window_limits::frame_limit`].
     pub max_frames: u32,
     /// Highlight the slab cell the viewport-centre ray selects while playing.
     /// Off by default, so every existing `--menu` run keeps the plain scene.
@@ -135,7 +164,7 @@ fn selection_opt_in_from(value: Option<&str>) -> bool {
 }
 
 /// Opens a window showing the offline menu and blocks the calling thread until
-/// it is closed (or `max_frames` frames have been presented).
+/// it is closed (or `max_frames` redraws have been handled).
 pub fn run(scene: &WorldScene, mesh: &Mesh, options: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("creating the event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -148,10 +177,18 @@ pub fn run(scene: &WorldScene, mesh: &Mesh, options: Options) -> Result<()> {
         state: None,
         ticks: 0,
         presented: 0,
+        failure: None,
     };
     event_loop
         .run_app(&mut app)
-        .context("running the event loop")
+        .context("running the event loop")?;
+    // A window, initialization or draw failure ends the loop through
+    // `event_loop.exit`, which reports success; the failure the run recorded
+    // decides the exit status instead.
+    match app.failure.take() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Which view the window is showing.
@@ -1172,6 +1209,11 @@ struct WindowState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// The bounds every `configure` of this surface goes through.
+    bounds: SurfaceBounds,
+    /// The last resize this window refused, so a drag past a limit explains
+    /// itself once instead of on every resize event.
+    refused: Option<(u32, u32)>,
     gpu: Gpu,
     client: Client,
     menu: MenuRenderer,
@@ -1202,6 +1244,7 @@ impl WindowState {
         scene_data: &WorldScene,
         mesh: &Mesh,
         select: bool,
+        requested: (u32, u32),
     ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
@@ -1210,13 +1253,20 @@ impl WindowState {
 
         let capabilities = surface.get_capabilities(&gpu.adapter);
         let format = preferred_format(&capabilities);
+        // The start extent is gated before the first `configure`: a run that
+        // asked for a size the device cannot draw fails here, with the limit and
+        // the way out, instead of panicking inside wgpu or playing at whatever
+        // size the compositor clamped the window to.
+        let bounds = SurfaceBounds::new(gpu.device.limits().max_texture_dimension_2d);
+        bounds.requested(requested)?;
         let size = window.inner_size();
+        let (width, height) = bounds.initial((size.width, size.height))?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width,
+            height,
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: vec![],
@@ -1224,11 +1274,13 @@ impl WindowState {
         };
         surface.configure(&gpu.device, &config);
 
-        let logical = size.to_logical::<f32>(window.scale_factor());
+        // The layout follows the extent the surface actually got, not the request
+        // the compositor may have clamped.
+        let (logical_width, logical_height) = logical_size(width, height, window.scale_factor());
         let client = Client::new(
             Size {
-                width: logical.width,
-                height: logical.height,
+                width: logical_width,
+                height: logical_height,
             },
             PlayWorld::from_scene(scene_data)?,
         );
@@ -1243,6 +1295,8 @@ impl WindowState {
             window,
             surface,
             config,
+            bounds,
+            refused: None,
             gpu,
             client,
             menu,
@@ -1259,18 +1313,55 @@ impl WindowState {
         })
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) {
-        if size.width == 0 || size.height == 0 {
-            return;
+    /// Applies a resize or a display scale change to the surface and the view.
+    ///
+    /// The surface is only ever configured at an extent the bounds accept, so a
+    /// minimized (zero) or over-limit request changes nothing: the last accepted
+    /// extent — and the layout that matches it — stays, the refusal is reported
+    /// once, and a later request that fits recovers. A request that keeps the
+    /// physical extent still re-lays-out the view, which is how a scale-factor
+    /// change reaches the menu's logical layout without touching the surface.
+    ///
+    /// Returns whether anything needs drawing: a reconfigured surface or a new
+    /// layout. A refused request changes nothing and returns `false`.
+    fn resize(&mut self, size: PhysicalSize<u32>) -> bool {
+        let configured = (self.config.width, self.config.height);
+        let layout = resize_layout(&self.bounds, configured, size, self.window.scale_factor());
+        match layout {
+            ResizeLayout::Configure { extent, logical } => {
+                self.config.width = extent.0;
+                self.config.height = extent.1;
+                self.surface.configure(&self.gpu.device, &self.config);
+                self.refused = None;
+                self.relayout(logical);
+                true
+            }
+            ResizeLayout::Relayout { logical } => {
+                self.relayout(logical);
+                true
+            }
+            ResizeLayout::Keep(why) => {
+                let requested = (size.width, size.height);
+                if self.refused != Some(requested) {
+                    self.refused = Some(requested);
+                    eprintln!(
+                        "window: keeping the {}x{} surface: {}; it is drawn again once the window \
+                         fits",
+                        self.config.width,
+                        self.config.height,
+                        why.describe()
+                    );
+                }
+                false
+            }
         }
-        self.config.width = size.width;
-        self.config.height = size.height;
-        self.surface.configure(&self.gpu.device, &self.config);
+    }
 
-        let logical = size.to_logical::<f32>(self.window.scale_factor());
+    /// Re-lays the menu and the scene camera out for a new logical window size.
+    fn relayout(&mut self, logical: (f32, f32)) {
         self.client.handle(InputEvent::Resize {
-            width: logical.width,
-            height: logical.height,
+            width: logical.0,
+            height: logical.1,
         });
         self.update_scene_camera();
         self.repaint();
@@ -1374,14 +1465,38 @@ impl WindowState {
 
     /// Draws one frame. Returns whether a frame was actually presented; an
     /// occluded or stale surface is a skip, not an error.
+    ///
+    /// `Outdated` replays `config`, which only ever holds an extent the bounds
+    /// accepted, so a stale surface cannot resurrect a refused size. `Lost` is
+    /// terminal instead: wgpu 30 asks for a new surface created over the window,
+    /// which this window does not create, so reconfiguring the old one would turn
+    /// a lost surface into a loop of failed draws.
     fn draw(&mut self) -> Result<bool> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                // Fail closed: the invariant is that `config` is always an
+                // extent the device accepted, so this cannot configure past it.
+                self.bounds
+                    .check(self.config.width, self.config.height)
+                    .map_err(|why| {
+                        anyhow::anyhow!(
+                            "the surface is configured at {}x{}, which cannot be replayed: {}",
+                            self.config.width,
+                            self.config.height,
+                            why.describe()
+                        )
+                    })?;
                 self.surface.configure(&self.gpu.device, &self.config);
-                println!("window: surface reconfigured");
+                println!("window: outdated surface reconfigured");
                 return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                return Err(anyhow::anyhow!(
+                    "the window surface was lost; wgpu 30 needs a new surface created from the \
+                     window before it can be drawn into again, which this run does not do"
+                ));
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(false);
@@ -1428,6 +1543,52 @@ fn needs_paint(painted: Option<&((u32, u32), Scene)>, size: (u32, u32), scene: &
     }
 }
 
+/// The size a physical extent lays the menu out at.
+fn logical_size(width: u32, height: u32, scale_factor: f64) -> (f32, f32) {
+    let logical = PhysicalSize::new(width, height).to_logical::<f32>(scale_factor);
+    (logical.width, logical.height)
+}
+
+/// What one `Resized` (or display scale change) event does to the window.
+///
+/// The decision is pure so a test can pin the two halves of it apart: a physical
+/// extent only reconfigures the surface when the bounds accept it, while the
+/// logical layout follows the extent in force even when that extent did not move
+/// — which is what carries a scale-factor change to the menu. A request that
+/// cannot be configured leaves both the surface and the layout at the last
+/// accepted extent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResizeLayout {
+    /// The bounds accepted this extent: configure the surface, then lay out.
+    Configure {
+        extent: (u32, u32),
+        logical: (f32, f32),
+    },
+    /// The extent is unchanged, but the layout still follows it.
+    Relayout { logical: (f32, f32) },
+    /// The request cannot be configured: keep the surface and the layout.
+    Keep(ExtentRejection),
+}
+
+/// The layout one resize event asks for; see [`ResizeLayout`].
+fn resize_layout(
+    bounds: &SurfaceBounds,
+    configured: (u32, u32),
+    size: PhysicalSize<u32>,
+    scale_factor: f64,
+) -> ResizeLayout {
+    match bounds.resize(configured, (size.width, size.height)) {
+        ResizeDecision::Accept { width, height } => ResizeLayout::Configure {
+            extent: (width, height),
+            logical: logical_size(width, height, scale_factor),
+        },
+        ResizeDecision::Unchanged => ResizeLayout::Relayout {
+            logical: logical_size(configured.0, configured.1, scale_factor),
+        },
+        ResizeDecision::Refuse(why) => ResizeLayout::Keep(why),
+    }
+}
+
 struct App<'a> {
     instance: wgpu::Instance,
     options: Options,
@@ -1439,6 +1600,11 @@ struct App<'a> {
     /// Redraw requests handled, whether or not a frame could be presented.
     ticks: u32,
     presented: u32,
+    /// The first failure that ended the run.
+    ///
+    /// The event loop stops by exiting, which reports success, so the failure is
+    /// kept here and returned by [`run`] once the loop has returned.
+    failure: Option<anyhow::Error>,
 }
 
 /// Routes one input event to the client and acts on whatever it asks for.
@@ -1487,14 +1653,49 @@ fn route(event_loop: &ActiveEventLoop, state: &mut WindowState, event: InputEven
 }
 
 impl App<'_> {
+    /// Handles one redraw request and acts on what it decided.
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = self.state.as_mut() else {
-            return;
-        };
-        if self.options.max_frames > 0 && self.ticks >= self.options.max_frames {
-            return;
+        match self.step() {
+            Ok(Step::Continue) => {}
+            Ok(Step::Stop) => event_loop.exit(),
+            Err(error) => self.fail(event_loop, error),
         }
-        self.ticks += 1;
+    }
+
+    /// Ends the run with `error`, keeping the first failure for the exit status.
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        } else {
+            log::warn!("a later failure while shutting down: {error:#}");
+        }
+        event_loop.exit();
+    }
+
+    /// One redraw: advance the walker, draw, and decide whether to run on.
+    ///
+    /// Every running frame asks for the next redraw — including a capped one whose
+    /// frame was skipped — so a run with no drawable window still wakes up, reaches
+    /// its cap, and fails there instead of waiting forever for a redraw the
+    /// compositor will never send.
+    fn step(&mut self) -> Result<Step> {
+        let App {
+            options,
+            state,
+            ticks,
+            presented,
+            ..
+        } = self;
+        // A redraw before the window exists yet does nothing, but it must not end
+        // the run: `resumed` is what creates the window.
+        let Some(state) = state.as_mut() else {
+            return Ok(Step::Continue);
+        };
+        let frames = options.max_frames;
+        if frames > 0 && *ticks >= frames {
+            return Ok(Step::Stop);
+        }
+        *ticks += 1;
 
         // Advance the offline walker from held keys and the real elapsed time.
         // The motion model bounds the delta, so a stalled frame cannot move the
@@ -1509,16 +1710,10 @@ impl App<'_> {
         }
         state.update_selection();
 
-        match state.draw() {
-            Ok(true) => self.presented += 1,
-            Ok(false) => {}
-            Err(error) => {
-                log::error!("draw failed: {error:#}");
-                event_loop.exit();
-                return;
-            }
+        if state.draw().context("drawing a frame")? {
+            *presented += 1;
         }
-        if self.presented == 1 {
+        if *presented == 1 {
             println!(
                 "window: presented {} at {}x{} ({} menu paint(s), {})",
                 view_title(state.client.view()),
@@ -1528,22 +1723,40 @@ impl App<'_> {
                 state.gpu.adapter_info.name
             );
         }
-        if self.options.max_frames > 0 && self.ticks >= self.options.max_frames {
-            println!(
-                "window: {} redraw(s), {} frame(s) presented, exiting",
-                self.ticks, self.presented
-            );
-            if self.presented == 0 {
-                println!(
-                    "window: no frames were presented (window occluded or headless session); \
-                     `--menu --out` renders the same menu offscreen"
-                );
+        match frame_limit(frames, *ticks, *presented) {
+            FrameLimit::Running => {
+                state.window.request_redraw();
+                Ok(Step::Continue)
             }
-            event_loop.exit();
-        } else if self.options.max_frames == 0 {
-            state.window.request_redraw();
+            FrameLimit::Reached => {
+                println!(
+                    "window: {} redraw(s), {} frame(s) presented, exiting",
+                    *ticks, *presented
+                );
+                Ok(Step::Stop)
+            }
+            FrameLimit::ReachedWithoutFrame => {
+                println!(
+                    "window: {} redraw(s), 0 frame(s) presented, exiting",
+                    *ticks
+                );
+                anyhow::bail!(
+                    "--frames {frames} handled {ticks} redraw(s) but presented no frame: the window \
+                     is occluded or this session has no desktop; `--menu --out` renders the same \
+                     menu offscreen, and dropping --frames runs the window interactively"
+                )
+            }
         }
     }
+}
+
+/// What one redraw did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Keep running.
+    Continue,
+    /// Stop the loop cleanly.
+    Stop,
 }
 
 impl ApplicationHandler for App<'_> {
@@ -1557,19 +1770,23 @@ impl ApplicationHandler for App<'_> {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                log::error!("failed to create a window: {error}");
-                event_loop.exit();
+                self.fail(
+                    event_loop,
+                    anyhow::Error::new(error).context("creating the window"),
+                );
                 return;
             }
         };
         let select = self.options.select;
-        match WindowState::new(
+        let created = WindowState::new(
             &self.instance,
             window.clone(),
             self.scene,
             self.mesh,
             select,
-        ) {
+            self.options.size,
+        );
+        match created {
             Ok(state) => {
                 let (image_width, image_height) = state.menu.size();
                 println!(
@@ -1590,10 +1807,7 @@ impl ApplicationHandler for App<'_> {
                 self.state = Some(state);
                 window.request_redraw();
             }
-            Err(error) => {
-                log::error!("failed to initialize rendering: {error:#}");
-                event_loop.exit();
-            }
+            Err(error) => self.fail(event_loop, error.context("initializing the menu window")),
         }
     }
 
@@ -1615,10 +1829,20 @@ impl ApplicationHandler for App<'_> {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(size) => state.resize(size),
+            // A request the bounds refuse leaves the surface and the layout at
+            // the last accepted extent and asks for no redraw of its own; one
+            // that fits — or a scale change that keeps the physical extent —
+            // reconfigures and re-lays-out here.
+            WindowEvent::Resized(size) => {
+                if state.resize(size) {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = state.window.inner_size();
-                state.resize(size);
+                if state.resize(size) {
+                    state.window.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => self.frame(event_loop),
             WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
@@ -1688,6 +1912,9 @@ impl ApplicationHandler for App<'_> {
     /// [`Self::about_to_wait`] so it terminates even where the compositor never
     /// asks for a redraw.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failure.is_some() {
+            return;
+        }
         if self.options.max_frames > 0 && self.ticks < self.options.max_frames {
             self.frame(event_loop);
         }
@@ -1906,6 +2133,58 @@ mod tests {
         assert_eq!(client.menu().size().height, 720.0);
         assert_eq!(press(&mut client, UiKey::Escape), None);
         assert_eq!(client.menu().size().width, 1280.0);
+    }
+
+    #[test]
+    fn a_resize_reconfigures_only_what_the_bounds_accept() {
+        let bounds = SurfaceBounds::new(8192);
+        assert_eq!(
+            resize_layout(&bounds, (960, 540), PhysicalSize::new(1280, 720), 1.0),
+            ResizeLayout::Configure {
+                extent: (1280, 720),
+                logical: (1280.0, 720.0),
+            }
+        );
+        // The same extent is not configured again, but the layout still follows
+        // the window.
+        assert_eq!(
+            resize_layout(&bounds, (960, 540), PhysicalSize::new(960, 540), 1.0),
+            ResizeLayout::Relayout {
+                logical: (960.0, 540.0)
+            }
+        );
+        // A minimized window keeps the last accepted extent and layout.
+        assert_eq!(
+            resize_layout(&bounds, (960, 540), PhysicalSize::new(0, 0), 1.0),
+            ResizeLayout::Keep(ExtentRejection::Empty)
+        );
+        // So does a request past the device's texture limit.
+        assert_eq!(
+            resize_layout(&bounds, (960, 540), PhysicalSize::new(9000, 540), 1.0),
+            ResizeLayout::Keep(ExtentRejection::TooWide {
+                width: 9000,
+                max: 8192,
+            })
+        );
+    }
+
+    #[test]
+    fn a_display_scale_change_relayouts_without_reconfiguring_the_surface() {
+        let bounds = SurfaceBounds::new(8192);
+        let physical = PhysicalSize::new(1920, 1080);
+        assert_eq!(
+            resize_layout(&bounds, (1920, 1080), physical, 1.0),
+            ResizeLayout::Relayout {
+                logical: (1920.0, 1080.0)
+            }
+        );
+        assert_eq!(
+            resize_layout(&bounds, (1920, 1080), physical, 2.0),
+            ResizeLayout::Relayout {
+                logical: (960.0, 540.0)
+            },
+            "the layout follows the new scale even though the extent did not move"
+        );
     }
 
     #[test]

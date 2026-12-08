@@ -1,8 +1,35 @@
 //! Interactive window smoke test.
 //!
-//! This is the only module that owns an event loop or a swapchain. It reuses
-//! exactly the same [`Renderer`] as the offline path, so a window that looks
-//! right is the same draw call the PNG comes from.
+//! Together with [`crate::menu_window`] and [`crate::pack_ui_window`] this is one
+//! of the modules that own an event loop and a swapchain. It reuses exactly the
+//! same [`Renderer`] as the offline path, so a window that looks right is the
+//! same draw call the PNG comes from.
+//!
+//! # Limits and exit status
+//!
+//! The surface is only ever configured at an extent [`SurfaceBounds`] accepted:
+//! the device's own `max_texture_dimension_2d` and this client's
+//! [`crate::window_limits::MAX_SURFACE_PIXELS`] budget are checked before every
+//! `configure` — the
+//! requested `--size`, the extent the window actually got, every resize, and the
+//! replay after an `Outdated` surface. So:
+//!
+//! * a `--size` that cannot be drawn is an error naming the limit and the way
+//!   out, before anything is configured, rather than playing at whatever extent
+//!   the compositor clamped the window to;
+//! * a minimized window, or a resize past a limit, changes nothing: the last
+//!   accepted extent — and the `Outdated` replay that uses it — stays, the
+//!   refusal is reported once, and a later resize that fits recovers;
+//! * a `Lost` surface is a terminal error. wgpu 30 answers `Lost` by asking for a
+//!   new `Instance::create_surface` over the window, which this run does not do,
+//!   so pretending a `configure` replayed it would loop instead of failing.
+//!
+//! `--frames N` caps the redraws *handled*, not the frames presented, so a run
+//! with no desktop still terminates; but a capped run that presented no frame is
+//! a failure, as is any window, initialization or draw error. The event loop
+//! reports success when it exits, so the run keeps its first failure and returns
+//! it from [`run`] for the process exit status. An interactive close (the window
+//! button or Escape) stays a clean exit.
 
 use std::sync::Arc;
 
@@ -16,13 +43,19 @@ use winit::window::{Window, WindowId};
 
 use crate::mesh::Mesh;
 use crate::render::{self, Camera, Gpu, Renderer};
+use crate::window_limits::{FrameLimit, ResizeDecision, SurfaceBounds, frame_limit};
 
 /// Options for the window smoke test.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub title: String,
     pub size: (u32, u32),
-    /// Exit after this many presented frames; `0` keeps the window open.
+    /// Handle at most this many redraws, then exit; `0` keeps the window open.
+    ///
+    /// The count is redraws *attempted*, not frames presented, so a run whose
+    /// window is occluded — or whose session has no desktop — still ends. Such a
+    /// run exits nonzero rather than passing for one that drew; see
+    /// [`crate::window_limits::frame_limit`].
     pub max_frames: u32,
 }
 
@@ -37,7 +70,7 @@ impl Default for Options {
 }
 
 /// Opens a window and renders the mesh until it is closed (or `max_frames`
-/// frames have been presented). Blocks the calling thread.
+/// redraws have been handled). Blocks the calling thread.
 pub fn run(mesh: &Mesh, options: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("creating the event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -49,10 +82,18 @@ pub fn run(mesh: &Mesh, options: Options) -> Result<()> {
         state: None,
         ticks: 0,
         presented: 0,
+        failure: None,
     };
     event_loop
         .run_app(&mut app)
-        .context("running the event loop")
+        .context("running the event loop")?;
+    // A window, initialization or draw failure ends the loop through
+    // `event_loop.exit`, which reports success; the failure the run recorded
+    // decides the exit status instead.
+    match app.failure.take() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Everything that exists only while the window does.
@@ -60,12 +101,22 @@ struct WindowState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// The bounds every `configure` of this surface goes through.
+    bounds: SurfaceBounds,
+    /// The last resize this window refused, so a drag past a limit explains
+    /// itself once instead of on every resize event.
+    refused: Option<(u32, u32)>,
     gpu: Gpu,
     renderer: Renderer,
 }
 
 impl WindowState {
-    fn new(instance: &wgpu::Instance, window: Arc<Window>, mesh: &Mesh) -> Result<Self> {
+    fn new(
+        instance: &wgpu::Instance,
+        window: Arc<Window>,
+        mesh: &Mesh,
+        requested: (u32, u32),
+    ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
             .context("creating the window surface")?;
@@ -73,13 +124,20 @@ impl WindowState {
 
         let capabilities = surface.get_capabilities(&gpu.adapter);
         let format = preferred_format(&capabilities);
+        // The start extent is gated before the first `configure`: a run that
+        // asked for a size the device cannot draw fails here, with the limit and
+        // the way out, instead of panicking inside wgpu or playing at whatever
+        // size the compositor clamped the window to.
+        let bounds = SurfaceBounds::new(gpu.device.limits().max_texture_dimension_2d);
+        bounds.requested(requested)?;
         let size = window.inner_size();
+        let (width, height) = bounds.initial((size.width, size.height))?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width,
+            height,
             present_mode: wgpu::PresentMode::AutoVsync,
             alpha_mode: capabilities.alpha_modes[0],
             view_formats: vec![],
@@ -94,34 +152,86 @@ impl WindowState {
             window,
             surface,
             config,
+            bounds,
+            refused: None,
             gpu,
             renderer,
         })
     }
 
-    fn resize(&mut self, size: PhysicalSize<u32>) {
-        if size.width == 0 || size.height == 0 {
-            return;
+    /// Applies a resize only when the bounds accept it.
+    ///
+    /// A minimized (zero) or over-limit request changes nothing: `config` — and
+    /// therefore the surface and the replay after an `Outdated` surface — stays
+    /// at the last accepted extent, the refusal is reported once, and a later
+    /// resize that fits reconfigures and recovers. An unchanged extent is not
+    /// reconfigured. Returns whether the surface was reconfigured.
+    fn resize(&mut self, size: PhysicalSize<u32>) -> bool {
+        let current = (self.config.width, self.config.height);
+        match self.bounds.resize(current, (size.width, size.height)) {
+            ResizeDecision::Accept { width, height } => {
+                self.config.width = width;
+                self.config.height = height;
+                self.surface.configure(&self.gpu.device, &self.config);
+                self.renderer.set_view_proj(
+                    &self.gpu.queue,
+                    Camera::smoke().view_proj(aspect(&self.config)),
+                );
+                self.refused = None;
+                true
+            }
+            ResizeDecision::Unchanged => false,
+            ResizeDecision::Refuse(why) => {
+                let requested = (size.width, size.height);
+                if self.refused != Some(requested) {
+                    self.refused = Some(requested);
+                    eprintln!(
+                        "window: keeping the {}x{} surface: {}; it is drawn again once the window \
+                         fits",
+                        self.config.width,
+                        self.config.height,
+                        why.describe()
+                    );
+                }
+                false
+            }
         }
-        self.config.width = size.width;
-        self.config.height = size.height;
-        self.surface.configure(&self.gpu.device, &self.config);
-        self.renderer.set_view_proj(
-            &self.gpu.queue,
-            Camera::smoke().view_proj(aspect(&self.config)),
-        );
     }
 
     /// Draws one frame. Returns whether a frame was actually presented; an
     /// occluded or stale surface is a skip, not an error.
+    ///
+    /// `Outdated` replays `config`, which only ever holds an extent the bounds
+    /// accepted, so a stale surface cannot resurrect a refused size. `Lost` is
+    /// terminal instead: wgpu 30 wants a new surface created over the window
+    /// before anything can be drawn again, and reconfiguring the old one would
+    /// turn a lost surface into a loop of failed draws.
     fn draw(&mut self) -> Result<bool> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                // Fail closed: the invariant is that `config` is always an
+                // extent the device accepted, so this cannot configure past it.
+                self.bounds
+                    .check(self.config.width, self.config.height)
+                    .map_err(|why| {
+                        anyhow::anyhow!(
+                            "the surface is configured at {}x{}, which cannot be replayed: {}",
+                            self.config.width,
+                            self.config.height,
+                            why.describe()
+                        )
+                    })?;
                 self.surface.configure(&self.gpu.device, &self.config);
-                println!("window: surface reconfigured");
+                println!("window: outdated surface reconfigured");
                 return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                return Err(anyhow::anyhow!(
+                    "the window surface was lost; wgpu 30 needs a new surface created from the \
+                     window before it can be drawn into again, which this run does not do"
+                ));
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(false);
@@ -162,6 +272,11 @@ struct App<'a> {
     /// Redraw requests handled, whether or not a frame could be presented.
     ticks: u32,
     presented: u32,
+    /// The first failure that ended the run.
+    ///
+    /// The event loop stops by exiting, which reports success, so the failure is
+    /// kept here and returned by [`run`] once the loop has returned.
+    failure: Option<anyhow::Error>,
 }
 
 impl ApplicationHandler for App<'_> {
@@ -175,12 +290,16 @@ impl ApplicationHandler for App<'_> {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(error) => {
-                log::error!("failed to create a window: {error}");
-                event_loop.exit();
+                self.fail(
+                    event_loop,
+                    anyhow::Error::new(error).context("creating the window"),
+                );
                 return;
             }
         };
-        match WindowState::new(&self.instance, window.clone(), self.mesh) {
+        let created =
+            WindowState::new(&self.instance, window.clone(), self.mesh, self.options.size);
+        match created {
             Ok(state) => {
                 println!(
                     "window: {}x{} surface on {} ({:?})",
@@ -192,10 +311,7 @@ impl ApplicationHandler for App<'_> {
                 self.state = Some(state);
                 window.request_redraw();
             }
-            Err(error) => {
-                log::error!("failed to initialize rendering: {error:#}");
-                event_loop.exit();
-            }
+            Err(error) => self.fail(event_loop, error.context("initializing the window")),
         }
     }
 
@@ -216,7 +332,14 @@ impl ApplicationHandler for App<'_> {
             {
                 event_loop.exit();
             }
-            WindowEvent::Resized(size) => state.resize(size),
+            // A resize the bounds refuse leaves the surface at its last
+            // accepted extent and asks for no redraw of its own; one that fits
+            // reconfigures here.
+            WindowEvent::Resized(size) => {
+                if state.resize(size) {
+                    state.window.request_redraw();
+                }
+            }
             WindowEvent::RedrawRequested => self.frame(event_loop),
             _ => {}
         }
@@ -226,6 +349,9 @@ impl ApplicationHandler for App<'_> {
     /// [`Self::about_to_wait`] so it terminates even in a headless session where
     /// the compositor never asks for a redraw.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failure.is_some() {
+            return;
+        }
         if self.options.max_frames > 0 && self.ticks < self.options.max_frames {
             self.frame(event_loop);
         }
@@ -233,24 +359,54 @@ impl ApplicationHandler for App<'_> {
 }
 
 impl App<'_> {
+    /// Handles one redraw request and acts on what it decided.
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(state) = self.state.as_mut() else {
-            return;
+        match self.step() {
+            Ok(Step::Continue) => {}
+            Ok(Step::Stop) => event_loop.exit(),
+            Err(error) => self.fail(event_loop, error),
+        }
+    }
+
+    /// Ends the run with `error`, keeping the first failure for the exit status.
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+        } else {
+            log::warn!("a later failure while shutting down: {error:#}");
+        }
+        event_loop.exit();
+    }
+
+    /// One redraw: draw, count the attempt, and decide whether to run on.
+    ///
+    /// Every running frame asks for the next redraw — including a capped one whose
+    /// frame was skipped — so a run with no drawable window still wakes up, reaches
+    /// its cap, and fails there instead of waiting forever for a redraw the
+    /// compositor will never send.
+    fn step(&mut self) -> Result<Step> {
+        let App {
+            options,
+            state,
+            ticks,
+            presented,
+            ..
+        } = self;
+        // A redraw before the window exists yet does nothing, but it must not end
+        // the run: `resumed` is what creates the window.
+        let Some(state) = state.as_mut() else {
+            return Ok(Step::Continue);
         };
-        if self.options.max_frames > 0 && self.ticks >= self.options.max_frames {
-            return;
+        let frames = options.max_frames;
+        if frames > 0 && *ticks >= frames {
+            return Ok(Step::Stop);
         }
-        self.ticks += 1;
-        match state.draw() {
-            Ok(true) => self.presented += 1,
-            Ok(false) => {}
-            Err(error) => {
-                log::error!("draw failed: {error:#}");
-                event_loop.exit();
-                return;
-            }
+        *ticks += 1;
+
+        if state.draw().context("drawing a frame")? {
+            *presented += 1;
         }
-        if self.presented == 1 {
+        if *presented == 1 {
             state.window.set_title(&format!(
                 "Lithicraft render smoke - {}",
                 state.gpu.adapter_info.name
@@ -260,22 +416,41 @@ impl App<'_> {
                 state.config.width, state.config.height, state.gpu.adapter_info.name
             );
         }
-        if self.options.max_frames > 0 && self.ticks >= self.options.max_frames {
-            println!(
-                "window: {} redraw(s), {} frame(s) presented, exiting",
-                self.ticks, self.presented
-            );
-            if self.presented == 0 {
-                println!(
-                    "window: no frames were presented (window occluded or headless session); \
-                     the offscreen PNG is the authoritative check"
-                );
+
+        match frame_limit(frames, *ticks, *presented) {
+            FrameLimit::Running => {
+                state.window.request_redraw();
+                Ok(Step::Continue)
             }
-            event_loop.exit();
-        } else if self.options.max_frames == 0 {
-            state.window.request_redraw();
+            FrameLimit::Reached => {
+                println!(
+                    "window: {} redraw(s), {} frame(s) presented, exiting",
+                    *ticks, *presented
+                );
+                Ok(Step::Stop)
+            }
+            FrameLimit::ReachedWithoutFrame => {
+                println!(
+                    "window: {} redraw(s), 0 frame(s) presented, exiting",
+                    *ticks
+                );
+                anyhow::bail!(
+                    "--frames {frames} handled {ticks} redraw(s) but presented no frame: the window \
+                     is occluded or this session has no desktop; the offscreen PNG is the \
+                     authoritative check, and dropping --frames runs the window interactively"
+                )
+            }
         }
     }
+}
+
+/// What one redraw did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Keep running.
+    Continue,
+    /// Stop the loop cleanly.
+    Stop,
 }
 
 fn aspect(config: &wgpu::SurfaceConfiguration) -> f32 {

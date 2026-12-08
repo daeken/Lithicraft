@@ -39,6 +39,7 @@ mod voxel_fixture;
 mod voxel_neighbors;
 mod voxel_pick;
 mod window;
+mod window_limits;
 
 use std::path::{Path, PathBuf};
 
@@ -494,7 +495,8 @@ fn print_usage() {
                             resource pack in a window (no server, no input\n\
                             beyond Escape)\n\
            --frames <n>     With --window, --menu or --pack-ui, exit after n\n\
-                            frames (0 = until closed)\n\
+                            redraws (0 = until closed); a capped run that\n\
+                            presented no frame exits nonzero\n\
            -h, --help       Show this help\n\n\
          With --menu, adding --out <path> renders the same menu offscreen\n\
          through the window's blit path and checks its pixels instead of\n\
