@@ -8,5 +8,6 @@
 //! using an injected channel and a synthetic envelope, not a stock session.
 
 pub mod nethernet_fragment;
+pub mod play_status;
 pub mod settings;
 pub mod settings_driver;
