@@ -1,0 +1,23 @@
+# Opt-in agent acceptance runner for the two-controller MCP smoke.
+# Standalone: own workspace root, own lockfile, and not a member of the root
+# package. Run it explicitly with --manifest-path. Dependencies are pinned in
+# the committed Cargo.lock and come from the local cargo cache (`--offline`).
+
+[package]
+name = "lithicraft-mcp-acceptance"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Two-controller stdio JSON-RPC acceptance run over the synthetic Lithicraft MCP smoke"
+publish = false
+# `cargo run` runs the acceptance runner, not the test double.
+default-run = "lithicraft-mcp-acceptance"
+
+# Standalone workspace root so this crate never joins or changes the main build.
+[workspace]
+
+[dependencies]
+# The same crates the main project already pins; nothing bespoke.
+base64 = "0.22"
+serde_json = "1"
