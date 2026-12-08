@@ -1,0 +1,11 @@
+{
+  "resource_pack_name": "Lithicraft Synthetic Item Textures",
+  "texture_data": {
+    "lithicraft:slate": {
+      "textures": "textures/items/lithicraft_slate"
+    },
+    "lithicraft:slate_explicit": {
+      "textures": "textures/items/lithicraft_tile.png"
+    }
+  }
+}

@@ -8,5 +8,6 @@
 #![forbid(unsafe_code)]
 
 pub mod bedrock;
+pub mod pack_texture;
 pub mod resource_pack;
 pub mod ui;
