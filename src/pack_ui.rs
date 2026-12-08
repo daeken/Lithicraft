@@ -91,6 +91,7 @@
 //! distinct UI textures     16          MAX_TEXTURES
 //! all decoded UI textures  32 MiB      MAX_DECODED_TEXTURE_BYTES_TOTAL
 //! canvas                   32 MiB RGBA8, 8,388,608 px  MAX_CANVAS_PIXELS
+//! one layout's paint work  16,777,216 destination px  MAX_PAINT_WORK_PIXELS
 //! ```
 //!
 //! A screen may name at most [`MAX_TEXTURES`] distinct `textures/ui/` images,
@@ -106,6 +107,20 @@
 //! [`MAX_CANVAS_SIDE`] pixels per side *and* at most [`MAX_CANVAS_PIXELS`] in
 //! total ([`PackUiError::CanvasTooLarge`]). The preview's 960x540 is 518,400
 //! pixels, 2 MiB of RGBA8.
+//!
+//! Painting is bounded by work as well as memory. Each image contributes its
+//! destination rectangle clipped to the canvas, each label its ink box
+//! (`text_width * text_height`) rather than its whole rectangle, and a layout
+//! whose total passes [`MAX_PAINT_WORK_PIXELS`] is rejected with
+//! [`PackUiError::PaintWorkTooLarge`] during layout, before [`Image::new`] or
+//! any pixel is written. The cap is absolute, not a multiple of the canvas: a
+//! layer costs the pixels it actually writes, so a small preview keeps
+//! accepting many tiny layers that together cover it several times, and a large
+//! canvas does not inherit a proportional allowance. Sixteen Mi pixels is twice
+//! the largest accepted canvas, so a full-canvas background plus one more
+//! full-canvas overlay is accepted at the maximum canvas size, while the
+//! 55-full-canvas screen the preview review measured at 960x540 (28.5M pixels,
+//! 4.44 s in a debug build) is refused before anything is allocated or painted.
 //!
 //! Peak transient allocation while opening a pack is therefore the cumulative
 //! texture limit plus at most one per-image maximum (32 MiB + 16 MiB = 48 MiB),
@@ -256,6 +271,18 @@ pub const MAX_CANVAS_SIDE: u32 = 16384;
 /// Both sides are still bounded by [`MAX_CANVAS_SIDE`]; this is the separate
 /// total, checked before the image is allocated. A bound of this slice.
 pub const MAX_CANVAS_PIXELS: u32 = 8 * 1024 * 1024;
+
+/// Largest accepted total paint work of one layout, in destination pixels.
+///
+/// Each image is charged its destination rectangle clipped to the canvas and
+/// each label its ink box, so off-canvas parts and unused label rectangle are
+/// free. The cap is absolute rather than a multiple of the canvas: a small
+/// preview keeps accepting many tiny layers that together cover it several
+/// times, and a large canvas does not get a proportionally larger allowance.
+/// Sixteen Mi pixels is twice [`MAX_CANVAS_PIXELS`], which admits a full-canvas
+/// background plus one more full-canvas overlay even at the largest accepted
+/// canvas size. A bound of this slice.
+pub const MAX_PAINT_WORK_PIXELS: u64 = 16 * 1024 * 1024;
 
 /// Largest accepted number of distinct `textures/ui/` images one screen may
 /// reference. A bound of this slice.
@@ -623,11 +650,19 @@ impl PackUi {
     /// document order. Label text is resolved here, so a missing `en_US.lang`
     /// key or text that does not fit its rectangle is an error rather than a
     /// blank or clipped label.
+    ///
+    /// The layout's aggregate paint work is checked against
+    /// [`MAX_PAINT_WORK_PIXELS`] here too, so an over-budget screen fails
+    /// before [`PackUi::render`] allocates a canvas or paints a pixel.
     pub fn layout(&self, width: u32, height: u32) -> Result<Vec<Placed>, PackUiError> {
         layout_screen(&self.screen, &self.strings, width, height)
     }
 
     /// Paint the screen into an opaque RGBA image of `width` x `height` pixels.
+    ///
+    /// The canvas and the layout's paint work are both validated by
+    /// [`PackUi::layout`] before [`Image::new`] runs, so either rejection
+    /// allocates nothing.
     pub fn render(&self, width: u32, height: u32) -> Result<Image, PackUiError> {
         let placed = self.layout(width, height)?;
         let mut canvas = Image::new(width, height);
@@ -706,6 +741,8 @@ pub enum PackUiError {
         pixels: u64,
         limit: u64,
     },
+    /// One layout would paint more destination pixels than this slice allows.
+    PaintWorkTooLarge { pixels: u64, limit: u64 },
     /// A label's text is wider or taller than its own rectangle.
     TextOverflow {
         element: String,
@@ -749,6 +786,10 @@ impl fmt::Display for PackUiError {
                 f,
                 "canvas {width}x{height} is {pixels} pixels; the limit is {limit} ({} MiB of RGBA8)",
                 limit.saturating_mul(4) / (1024 * 1024)
+            ),
+            Self::PaintWorkTooLarge { pixels, limit } => write!(
+                f,
+                "the layout paints {pixels} destination pixels; the limit is {limit}"
             ),
             Self::TextOverflow {
                 element,
@@ -1487,7 +1528,60 @@ fn layout_screen(
         &mut placed,
     )?;
     placed.sort_by_key(|element| element.layer);
+    let work = paint_work(&placed, width, height);
+    if work > MAX_PAINT_WORK_PIXELS {
+        return Err(PackUiError::PaintWorkTooLarge {
+            pixels: work,
+            limit: MAX_PAINT_WORK_PIXELS,
+        });
+    }
     Ok(placed)
+}
+
+/// Deterministic upper bound on the destination pixels `placed` writes.
+///
+/// An image costs its clipped destination rectangle, exactly the cells
+/// [`blit`] writes, so a layer dragged off-canvas is free. A label costs its
+/// ink box, an upper bound on the glyph cells [`paint::draw_text`] fills and
+/// the full length of its text scan, not its (possibly much larger) rectangle.
+fn paint_work(placed: &[Placed], width: u32, height: u32) -> u64 {
+    let mut total = 0u64;
+    for element in placed {
+        let cost = match &element.content {
+            Content::None => 0,
+            Content::Image { .. } => clipped_area(element.rect, width, height),
+            Content::Label {
+                text, glyph_scale, ..
+            } => u64::from(paint::font::text_width(text, *glyph_scale))
+                .saturating_mul(u64::from(paint::font::text_height(*glyph_scale))),
+        };
+        total = total.saturating_add(cost);
+    }
+    total
+}
+
+/// Pixels of `rect` that land on a `width` x `height` canvas.
+///
+/// Mirrors [`blit`]'s rounding exactly, so the preflight charge is the work the
+/// blit would really do; a non-finite edge contributes no pixels.
+fn clipped_area(rect: Rect, width: u32, height: u32) -> u64 {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return 0;
+    }
+    let snap = |value: f32, limit: u32| -> u32 {
+        if value.is_finite() {
+            value.round().clamp(0.0, limit as f32) as u32
+        } else {
+            0
+        }
+    };
+    let left = snap(rect.x, width);
+    let top = snap(rect.y, height);
+    let right = snap(rect.right(), width);
+    let bottom = snap(rect.bottom(), height);
+    let columns = u64::from(right.saturating_sub(left));
+    let rows = u64::from(bottom.saturating_sub(top));
+    columns.saturating_mul(rows)
 }
 
 /// Place one element and its children, in document order.
@@ -2221,6 +2315,64 @@ mod tests {
             );
             assert!(error.to_string().contains("the limit is"), "{error}");
         }
+    }
+
+    #[test]
+    fn paint_work_is_clipped_to_the_canvas_and_capped_at_an_exact_boundary() {
+        fn image(name: &str, size: &str, extra: &str) -> String {
+            format!(
+                r#"{{ "{name}": {{ "type": "image", "size": {size}, "texture": "textures/ui/probe"{extra} }} }}"#
+            )
+        }
+        fn body(controls: &[String]) -> String {
+            format!(
+                r#"{{ "type": "panel", "size": ["100%", "100%"], "controls": [ {} ] }}"#,
+                controls.join(", ")
+            )
+        }
+
+        // 4096x2048 is the largest accepted canvas. Two full-canvas images are
+        // exactly MAX_PAINT_WORK_PIXELS; one layer hanging entirely off the
+        // bottom-right writes nothing and costs nothing.
+        let controls = [
+            image("a", r#"["100%", "100%"]"#, ""),
+            image("b", r#"["100%", "100%"]"#, ""),
+            image("off", "[10, 10]", r#", "offset": [4096, 2048]"#),
+        ];
+        lay_out(&body(&controls), "", 4096, 2048).expect("exactly at the paint budget is accepted");
+
+        // One more visible pixel is one more than the budget.
+        let controls = [
+            image("a", r#"["100%", "100%"]"#, ""),
+            image("b", r#"["100%", "100%"]"#, ""),
+            image("off", "[10, 10]", r#", "offset": [4096, 2048]"#),
+            image("dot", "[1, 1]", ""),
+        ];
+        let error = lay_out(&body(&controls), "", 4096, 2048)
+            .expect_err("one pixel over the budget is rejected");
+        let message = error.to_string();
+        match error {
+            PackUiError::PaintWorkTooLarge { pixels, limit } => {
+                assert_eq!(pixels, MAX_PAINT_WORK_PIXELS + 1);
+                assert_eq!(limit, MAX_PAINT_WORK_PIXELS);
+            }
+            other => panic!("expected PaintWorkTooLarge, got {other:?}"),
+        }
+        assert!(message.contains("destination pixels"), "{message}");
+    }
+
+    #[test]
+    fn a_label_costs_its_ink_box_not_its_rectangle() {
+        // A full-canvas image on the largest canvas is half the paint budget.
+        // Charging the label's whole rectangle would put this layout one pixel
+        // over, but `draw_text` only touches the 25x35 ink box, so it is cheap.
+        let body = r#"{ "type": "panel", "size": ["100%", "100%"], "controls": [
+            { "fill": { "type": "image", "size": ["100%", "100%"], "texture": "textures/ui/probe" } },
+            { "text": { "type": "label", "size": ["100%", "100%"], "text": "probe.k", "font_size": "extra_large" } },
+            { "dot": { "type": "image", "size": [1, 1], "texture": "textures/ui/probe" } }
+        ] }"#;
+        lay_out(body, "probe.k=K\n", 4096, 2048)
+            .expect("the label's unused rectangle is not charged as paint work");
     }
 
     #[test]

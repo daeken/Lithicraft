@@ -17,10 +17,12 @@
 //! fit, and (on Unix) a symlinked texture. Each must fail with an error that
 //! names the cause.
 //!
-//! Three more negatives bound what one pack may make this module hold: a canvas
-//! over the total pixel budget, a screen naming more distinct textures than the
-//! budget allows, and a pack whose decoded textures add up past the cumulative
-//! byte budget. Each is checked before the allocation it guards.
+//! Four more negatives bound what one pack may make this module hold or paint: a
+//! canvas over the total pixel budget, a screen naming more distinct textures
+//! than the budget allows, a pack whose decoded textures add up past the
+//! cumulative byte budget, and a screen whose layers paint more destination
+//! pixels than the paint-work budget. Each is checked before the allocation or
+//! paint it guards.
 //!
 //! What this proves is this repository's own contract for one static screen.
 //! No stock Bedrock client, asset, protocol or server is involved, and nothing
@@ -29,7 +31,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lithicraft::pack_ui::{MAX_CANVAS_SIDE, PackUi, PackUiError};
+use lithicraft::pack_ui::{MAX_CANVAS_SIDE, MAX_PAINT_WORK_PIXELS, PackUi, PackUiError};
 use lithicraft::ui::Rect;
 use lithicraft::ui::paint::{Image, Rgb};
 
@@ -191,6 +193,33 @@ fn write_screen_with_images(pack: &Path, paths: &[String]) {
     let screen = format!(
         "{{ \"namespace\": \"lithicraft\", \"main\": {{ \"type\": \"panel\", \"size\": [\"100%\", \"100%\"], \"controls\": [{}] }} }}",
         controls.join(", ")
+    );
+    fs::write(pack.join("ui/lithicraft_screen.json"), screen).expect("write the screen");
+}
+
+/// Replace the fixture screen with `main` holding `count` full-canvas images
+/// of the fixture backdrop, nested in panels to respect `MAX_CHILDREN`.
+fn write_screen_with_full_canvas_layers(pack: &Path, count: usize) {
+    fn controls(count: usize) -> String {
+        let mut entries: Vec<String> = (0..count.min(15))
+            .map(|index| {
+                format!(
+                    "{{ \"layer{index}\": {{ \"type\": \"image\", \"size\": [\"100%\", \"100%\"], \"texture\": \"textures/ui/pack_fixture_backdrop\" }} }}"
+                )
+            })
+            .collect();
+        if count > 15 {
+            entries.push(format!(
+                "{{ \"nested\": {{ \"type\": \"panel\", \"size\": [\"100%\", \"100%\"], \"controls\": [ {} ] }} }}",
+                controls(count - 15)
+            ));
+        }
+        entries.join(", ")
+    }
+
+    let screen = format!(
+        "{{ \"namespace\": \"lithicraft\", \"main\": {{ \"type\": \"panel\", \"size\": [\"100%\", \"100%\"], \"controls\": [ {} ] }} }}",
+        controls(count)
     );
     fs::write(pack.join("ui/lithicraft_screen.json"), screen).expect("write the screen");
 }
@@ -462,6 +491,36 @@ fn decoded_texture_bytes_over_the_budget_are_rejected() {
     assert!(
         error.to_string().contains("decoded UI texture bytes"),
         "{error}"
+    );
+}
+
+#[test]
+fn more_paint_work_than_the_budget_allows_is_rejected_before_painting() {
+    // Thirty-three full-canvas layers stay inside every structural limit (36
+    // elements, depth 4, at most 16 controls per array, one texture) yet paint
+    // 33 x 960 x 540 = 17,107,200 destination pixels, over the budget.
+    let (_dir, pack) = copied_fixture("too-much-paint");
+    write_screen_with_full_canvas_layers(&pack, 33);
+    let ui = PackUi::open_dir(&pack).expect("the pack opens");
+
+    let error = ui
+        .render(WIDTH, HEIGHT)
+        .expect_err("33 full-canvas layers are rejected");
+    let message = error.to_string();
+    assert!(
+        matches!(error, PackUiError::PaintWorkTooLarge { pixels, limit }
+            if pixels == 33 * u64::from(WIDTH) * u64::from(HEIGHT)
+                && limit == MAX_PAINT_WORK_PIXELS),
+        "{message}"
+    );
+    assert!(message.contains("destination pixels"), "{message}");
+
+    // The refusal comes from layout, which never allocates a canvas, so the
+    // pack is rejected before a frame is allocated or painted. The ordinary
+    // fixture still renders its documented 960x540 picture above.
+    assert!(
+        ui.layout(WIDTH, HEIGHT).is_err(),
+        "layout rejects the same screen"
     );
 }
 
