@@ -8,6 +8,10 @@
 2. **Get two agents into the same world early.** As soon as one live session works, run two independently controlled Lithicraft sessions against the same stock BDS before expanding gameplay coverage. Confirm distinct player identities and overlapping lifetimes on the server; move one agent, verify the other observes the movement, and confirm one can disconnect and rejoin without disrupting the other. Use authorized test identities if required; never share or store credentials in fixtures.
 3. **Expand parity by scenario.** Track stock-verified coverage for multiplayer and entity behavior, terrain and block interaction, inventory and gameplay, UI/input/accessibility, audio and visuals, and platform support. Record the stock release, platform, expected behavior, and failing or untested cases for each claim.
 
+## Parallel offline client work
+
+Rendering, UI, input, and local resource-pack support have their own milestones and tests. None depends on NetherNet, Xbox sign-in, or a live world. Start UI behavior with original fixtures, then support standard Bedrock resource packs supplied by the user; don't bundle stock assets. Use local scene data to exercise the same rendering and UI paths that live sessions will use later.
+
 ## Agent testing
 
 - **MCP:** Start with an opt-in local MCP for repeatable smoke captures. After live sessions work, expose structured controls for starting and stopping distinct sessions, input, state queries, and per-session screenshots. Keep live and synthetic results clearly labeled.
