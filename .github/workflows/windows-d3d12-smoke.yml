@@ -17,20 +17,41 @@
 #    scene data the picture came from), writes the PNG and exits 0.
 #  * The adapter that process selected is the software rasterizer. One run
 #    prints exactly one line of the form `adapter: <name> (<Backend>,
-#    <DeviceType>)` for the adapter it actually opened, and this lane requires
-#    exactly one such line in that process's stdout, byte for byte equal to
-#      adapter: Microsoft Basic Render Driver (Dx12, Cpu)
-#    That line is the whole software label. It is the adapter's own identity and
-#    device type (wgpu-hal maps DXGI_ADAPTER_FLAG_SOFTWARE to DeviceType::Cpu),
-#    not a guess from what the machine has installed: a harness scanning for
-#    `d3d10warp.dll`, a DXGI vendor number or a driver-name blacklist would be
-#    both weaker and a different claim. `Dx12` in that line is also the backend
-#    proof: this build compiles the instance with DX12 as its only backend on
-#    Windows (`src/render.rs`), so a Vulkan or Metal adapter line cannot occur,
-#    and any other line fails closed instead of being reinterpreted.
+#    <DeviceType>)` for the adapter it actually opened, and this lane splits the
+#    software claim from the description that adapter happens to carry:
+#      - shape gate: exactly one adapter line, matching
+#          ^adapter: ([^()]+) \(Dx12, Cpu\)$
+#        `Dx12` + `Cpu` is the definitive part. wgpu-hal maps
+#        DXGI_ADAPTER_FLAG_SOFTWARE to DeviceType::Cpu, the only software D3D12
+#        rasterizer is WARP, and this build compiles the instance with DX12 as
+#        its only backend on Windows (`src/render.rs`), so a Vulkan or Metal
+#        adapter line cannot occur and any other line fails closed instead of
+#        being reinterpreted.
+#      - description gate: that adapter's description contains `Microsoft Basic
+#        Render Driver`, the DXGI description WARP carries today. It stays
+#        strict, but it is reported as a description drift and never as "not
+#        the software rasterizer": Microsoft's own DXGI notes describe two
+#        adapters with this name (a render-only SOFTWARE-flagged one, and one
+#        that "has outputs and doesn't have the DXGI_ADAPTER_FLAG_SOFTWARE value
+#        set"), so the flag, not the string, is what makes the adapter software.
+#        A red here means the expectation needs updating after a look, not that
+#        the run was hardware.
+#    The software label is only ever the adapter's own line, never a guess from
+#    what the machine has installed: a harness scanning for `d3d10warp.dll`, a
+#    DXGI vendor number or a driver-name blacklist would be both weaker and a
+#    different claim.
 #  * Its real synthetic pixel smoke passed: `smoke OK` is printed only after the
 #    binary's own marker assertion, and the PNG must exist on disk with a PNG
 #    signature (created fresh in this job - a stale file cannot stand in).
+#  * The pixels follow scene data, not merely "a marker is somewhere".
+#    `render::tests::offscreen_marker_check_follows_scene_data` renders both
+#    scenes through the same code path on the same adapter and requires the
+#    moved marker in its new colour, zero pixels of the old colour, and a
+#    displacement of more than 10% of the width. It runs here with
+#    `LITHICRAFT_REQUIRE_GPU=1`, which turns its "no wgpu adapter" skip into a
+#    failure. That is the same test `linux-vulkan-smoke.yml` runs, so the two
+#    software lanes make the same-strength pixel claim; no source changes, the
+#    test is committed code selected by its exact name.
 #  * Nothing else. WARP is a CPU rasterizer inside a hosted VM: not hardware
 #    D3D12, not a vendor GPU driver, and not a desktop check - no window, no
 #    surface, no swapchain, no presentation, every pixel read back offscreen. It
@@ -40,25 +61,42 @@
 #  * Diagnostics, not claims. The runner image, the native MSVC triple and the
 #    versions of the system DLLs this path loads or uses (`d3d12.dll`,
 #    `d3d12core.dll`, `d3d10warp.dll`, `dxgi.dll`) are recorded in the log and
-#    the job summary so a changed image can be explained afterwards. None of
-#    them gates anything, and the DLL inventory is never used to decide whether
-#    the run was software - only the selected adapter line is.
-#  * Locked, bounded, read-only. `--locked` on the only cargo command;
-#    `permissions: contents: read`; SHA-pinned `actions/checkout` and a pinned
-#    rustup toolchain (the fixed release 1.99.1, the same pin as ci.yml and the
-#    portability lanes; rustup verifies each artifact it downloads against the
-#    release's published hashes, and the rustup version in use is recorded); no
-#    secrets, tokens, caches or remote fixtures; the only network traffic is the
-#    pinned toolchain and the locked crates from their public sources; the job
-#    and both long steps are time-bounded.
+#    the job summary so a changed image can be explained afterwards.
+#    `d3d12core.dll` is the D3D12 Agility SDK redistributable, not an OS
+#    component, so "absent" is the expected result for a build on the system
+#    D3D12 runtime and is labelled as such rather than reading like a missing
+#    dependency. None of this gates anything, and the DLL inventory is never
+#    used to decide whether the run was software - only the selected adapter
+#    line is.
+#  * The smoke step also sets `RUST_LOG=wgpu_hal=debug` (verbosity, not a build
+#    override: `main.rs` initialises env_logger from it, it changes no build
+#    input and it requests no D3D12 debug layer). The lines it produces are
+#    recorded, never gated: `Using FXC for shader compilation` / `Using dynamic
+#    DXC ...` / `No D3D12 Agility SDK configuration provided` are the datum that
+#    separates "this image exposes no WARP" from "WARP was exposed and filtered
+#    out by wgpu-hal". wgpu-hal's own drop reason (resource binding tier, feature
+#    level, shader model) is not logged even at that verbosity; reading it needs
+#    a one-shot probe and deliberately stays out of this committed lane.
+#  * Locked, bounded, read-only. `--locked` on both cargo commands (one build,
+#    one test run of committed code); `permissions: contents: read`; SHA-pinned
+#    `actions/checkout` and a pinned rustup toolchain (the fixed release 1.99.1,
+#    the same pin as ci.yml and the portability lanes; rustup verifies each
+#    artifact it downloads against the release's published hashes, and the
+#    rustup version in use is recorded); no secrets, tokens, caches or remote
+#    fixtures; the only network traffic is the pinned toolchain and the locked
+#    crates from their public sources; the job and each long step (build, marker
+#    oracle, render) are time-bounded.
 #  * No existing lane changes meaning. `ci.yml` (macOS) stays the required lane,
 #    `portability.yml` stays compile-only and GPU-free, and
 #    `linux-vulkan-smoke.yml` keeps its own software-Vulkan evidence. This file
 #    adds exactly one opt-in Windows software-D3D12 data point.
 #
-# This workflow has not been dispatched yet: there is no hosted Windows D3D12
-# result behind it, so it stands as an unrun, fail-closed gate until someone
-# dispatches it deliberately.
+# Hosted result so far: dispatched on `main` as run 48002232179 (2026-12-08,
+# `windows-2025`, ImageOS `win25-vs2026` / ImageVersion `20261129.326.1`), green
+# - adapter line `adapter: Microsoft Basic Render Driver (Dx12, Cpu)`, marker
+# 8906 px, PNG 8337 bytes. It is still opt-in (`workflow_dispatch` only) and
+# still makes no hardware, presentation, stock Bedrock, network, identity or
+# interoperability claim.
 
 name: Windows D3D12 (WARP) smoke
 
@@ -80,7 +118,7 @@ jobs:
   warp:
     name: offscreen smoke on the Windows software rasterizer (D3D12 WARP)
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -193,7 +231,16 @@ jobs:
             $path = Join-Path -Path $env:SystemRoot -ChildPath "System32\$dll"
             $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
             if ($null -eq $item) {
-              $diagnostics += "system dll: $dll absent at $path"
+              # d3d12core.dll is the D3D12 Agility SDK redistributable, not an OS
+              # component: a build on the system D3D12 runtime is expected not to
+              # find it, so say that instead of letting it read as a missing
+              # dependency.
+              $note = if ($dll -eq 'd3d12core.dll') {
+                ' (expected: Agility SDK redistributable, not an OS component; this build uses the system D3D12 runtime)'
+              } else {
+                ''
+              }
+              $diagnostics += "system dll: $dll absent at $path$note"
             } else {
               $diagnostics += ('system dll: {0} file {1}, product {2}' -f $dll, $item.VersionInfo.FileVersion, $item.VersionInfo.ProductVersion)
             }
@@ -235,7 +282,13 @@ jobs:
 
       - name: Offscreen smoke, fail closed unless the selected adapter is WARP
         shell: pwsh
-        timeout-minutes: 10
+        timeout-minutes: 8
+        # RUST_LOG is verbosity, not a build override: `main.rs` initialises
+        # env_logger from it, so it changes no build input and requests no D3D12
+        # debug layer. It is what makes the wgpu-hal shader-compiler choice
+        # visible when a run goes red (see the diagnostics at the end).
+        env:
+          RUST_LOG: wgpu_hal=debug
         run: |
           $ErrorActionPreference = 'Stop'
           # The process is judged by its exit code, its stdout and its PNG - not
@@ -243,16 +296,22 @@ jobs:
           # warnings are printed below for the record.
           $PSNativeCommandUseErrorActionPreference = $false
 
-          # The only adapter line this lane accepts, byte for byte. The client
+          # The shape of the one adapter line this lane accepts. The client
           # prints `adapter: <name> (<Backend>, <DeviceType>)` for the adapter it
           # opened (`println!` in src/main.rs), so this is that process talking
           # about itself rather than anything this workflow enumerated.
-          $expectedAdapterLine = 'adapter: Microsoft Basic Render Driver (Dx12, Cpu)'
+          #
+          # `(Dx12, Cpu)` is the definitive software signal: wgpu-hal maps
+          # DXGI_ADAPTER_FLAG_SOFTWARE to DeviceType::Cpu, WARP is the only
+          # software D3D12 rasterizer, and DX12 is this build's only backend on
+          # Windows. The name is captured but checked separately, because the
+          # description is not definitive - Microsoft documents two adapters
+          # carrying the WARP description, one of them not SOFTWARE-flagged.
+          $adapterPattern = '^adapter: ([^()]+) \(Dx12, Cpu\)$'
+          $expectedAdapterDescription = 'Microsoft Basic Render Driver'
 
-          # Whole-line, case-sensitive equality after dropping a trailing CR. No
-          # substring, regex or name-only comparison: the same name on Vulkan, as
-          # an IntegratedGpu, with another device type, with extra text around it
-          # or in different case is not this adapter.
+          # Whole-line, case-sensitive equality after dropping a trailing CR,
+          # used for the fixed `smoke OK` line below.
           function Select-ExactLine {
             param([string[]] $Lines, [string] $Expected)
             foreach ($line in $Lines) {
@@ -271,7 +330,8 @@ jobs:
               [int] $ExitCode,
               [string[]] $Stdout,
               [string] $PngPath,
-              [string] $ExpectedAdapterLine
+              [string] $AdapterPattern,
+              [string] $ExpectedAdapterDescription
             )
             $failures = @()
             if ($null -eq $Stdout) { $Stdout = @() }
@@ -280,15 +340,31 @@ jobs:
               $failures += "the client exited $ExitCode"
             }
 
+            # Gate 1: exactly one adapter line, and it is a software D3D12 one.
             $adapterLines = @($Stdout | Where-Object {
               $null -ne $_ -and $_.TrimEnd([char] 13).StartsWith('adapter: ', [System.StringComparison]::Ordinal)
             })
+            $softwareLines = @()
             if ($adapterLines.Count -ne 1) {
               $failures += "expected exactly one adapter line in the client's stdout, found $($adapterLines.Count): $($adapterLines -join ' | ')"
+            } else {
+              $adapterLine = $adapterLines[0].TrimEnd([char] 13)
+              if ($adapterLine -cmatch $AdapterPattern) {
+                $softwareLines = @($adapterLine)
+              } else {
+                $failures += "the client rendered on '$adapterLine', which is not a '(Dx12, Cpu)' software adapter, so this run was not the Windows D3D12 software rasterizer"
+              }
             }
-            $exact = @(Select-ExactLine -Lines $Stdout -Expected $ExpectedAdapterLine)
-            if ($exact.Count -ne 1) {
-              $failures += "the client's stdout has no line exactly equal to '$ExpectedAdapterLine', so the selected adapter is not the Windows software rasterizer on DX12"
+
+            # Gate 2: the DXGI description WARP is expected to carry. A failure
+            # here is a description drift, not a hardware run: gate 1 already
+            # established the software classification from the DXGI software
+            # flag, so the wording must not deny it.
+            if ($softwareLines.Count -eq 1) {
+              $name = ([regex]::Match($softwareLines[0], $AdapterPattern)).Groups[1].Value
+              if (-not $name.Contains($ExpectedAdapterDescription, [System.StringComparison]::Ordinal)) {
+                $failures += "the selected adapter is software D3D12 ('(Dx12, Cpu)', i.e. the DXGI software flag) but reports the DXGI description '$name', not '$ExpectedAdapterDescription'; the software classification stands and only the description drifted, so update this workflow's expectation after a look"
+              }
             }
 
             # `smoke OK` is printed only after the binary's own marker assertion
@@ -344,24 +420,101 @@ jobs:
           $stderr | ForEach-Object { Write-Host $_ }
           Write-Host "--- client exit code: $exit ---"
 
-          $failures = @(Test-WarpSmokeEvidence -ExitCode $exit -Stdout $stdout -PngPath $png -ExpectedAdapterLine $expectedAdapterLine)
+          # Recorded, never gated. Under RUST_LOG=wgpu_hal=debug the process logs
+          # which shader compiler wgpu-hal resolved and whether an Agility SDK
+          # configuration was found - the datum that separates "this image
+          # exposes no WARP" from "WARP was exposed and filtered out". The drop
+          # reason itself is not logged at any level; see the header note.
+          $compilerLines = @(@($stdout) + @($stderr) | Where-Object {
+            $null -ne $_ -and $_ -match 'for shader compilation|Agility SDK'
+          })
+          Write-Host '--- wgpu-hal shader compiler diagnostics (recorded, never a gate) ---'
+          if ($compilerLines.Count -eq 0) {
+            Write-Host '(no wgpu_hal compiler line was logged)'
+          }
+          $compilerLines | ForEach-Object { Write-Host $_ }
+
+          $failures = @(Test-WarpSmokeEvidence -ExitCode $exit -Stdout $stdout -PngPath $png -AdapterPattern $adapterPattern -ExpectedAdapterDescription $expectedAdapterDescription)
           if ($failures.Count -gt 0) {
             foreach ($failure in $failures) { Write-Host "::error::$failure" }
             Write-Host '::error::the Windows D3D12 smoke failed a gate; refusing to record this as evidence'
             exit 1
           }
 
+          # Quote the line this process actually printed rather than the pattern
+          # it was expected to match, so the summary stays truthful if the
+          # description ever drifts.
           $pngBytes = (Get-Item -LiteralPath $png).Length
+          $adapterLine = @($stdout | Where-Object {
+            $null -ne $_ -and $_.TrimEnd([char] 13) -cmatch $adapterPattern
+          })[0].TrimEnd([char] 13)
+          $compiler = if ($compilerLines.Count -eq 0) {
+            'not logged'
+          } else {
+            $compilerLine = @($compilerLines | Where-Object { $_ -match 'for shader compilation' })[0]
+            if (-not $compilerLine) { $compilerLine = $compilerLines[0] }
+            # env_logger prefixes `[timestamp LEVEL target]`; keep the message.
+            ($compilerLine -replace '^\[[^\]]*\]\s*', '').Trim()
+          }
           $summary = @(
             '### Windows D3D12 offscreen smoke (software rasterizer)',
             '',
             ('- runner image: `windows-2025` (ImageOS `{0}`, ImageVersion `{1}`)' -f $env:ImageOS, $env:ImageVersion),
             '- native triple: `x86_64-pc-windows-msvc`',
-            ("- selected adapter, quoted from the rendered process' own stdout: ``{0}``" -f $expectedAdapterLine),
-            '- labeled software because the selected adapter is WARP with `DeviceType::Cpu`, not because of any system inventory',
+            ("- selected adapter, quoted from the rendered process' own stdout: ``{0}``" -f $adapterLine),
+            '- labeled software because that line ends in `(Dx12, Cpu)` - the DXGI software flag on the DX12 backend - not because of any system inventory',
+            ("- wgpu-hal shader compiler: ``{0}`` (recorded under `RUST_LOG=wgpu_hal=debug`, never a gate)" -f $compiler),
             ("- synthetic pixel check: the client's own `smoke OK` after its marker assertion at 960x540, PNG {0} bytes" -f $pngBytes),
             '',
             'Software D3D12 (CPU rasterizer) on a hosted Windows VM: no hardware GPU, no window, surface or presentation, no stock Bedrock assets or pixels, no network, no identity and no interoperability claim.'
           )
           $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
           Write-Host ($summary -join [Environment]::NewLine)
+
+      - name: Marker-moves oracle on the same adapter (LITHICRAFT_REQUIRE_GPU=1)
+        shell: pwsh
+        # Parity with linux-vulkan-smoke.yml, which runs this same test: the
+        # binary run above proves a marker is on screen, this proves the pixels
+        # follow scene data. No source change - `src/render.rs` already has the
+        # test - and the adapter label still comes only from the binary run,
+        # which is the same job, the same machine and the same Gpu::init.
+        timeout-minutes: 12
+        env:
+          LITHICRAFT_REQUIRE_GPU: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $log = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'warp-marker-oracle.log'
+
+          # `--exact` selects one test by its full path, so a filter miss shows
+          # up as a missing result line instead of a silently skipped run.
+          cargo test --locked --bin lithicraft -- --exact --test-threads=1 --nocapture render::tests::offscreen_marker_check_follows_scene_data 2>&1 |
+            Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::render::tests::offscreen_marker_check_follows_scene_data failed ($LASTEXITCODE)"
+            exit 1
+          }
+
+          $lines = @(Get-Content -LiteralPath $log -Encoding utf8)
+          $results = @($lines | Where-Object { $_ -match '^test result: ok\. 1 passed; 0 failed' })
+          if ($results.Count -ne 1) {
+            Write-Host '::error::the marker-moves oracle did not run exactly once and pass'
+            exit 1
+          }
+          if (@($lines | Where-Object { $_ -match 'skipping: no wgpu adapter' }).Count -gt 0) {
+            Write-Host '::error::the marker-moves oracle took its no-adapter skip path despite LITHICRAFT_REQUIRE_GPU=1'
+            exit 1
+          }
+
+          $recorded = @($lines | Where-Object { $_ -match '^(test result:|test render::tests::[^ ]+ \.\.\. ok)' })
+          $block = @(
+            '### Marker-moves oracle (same adapter, same job)',
+            '',
+            '```text'
+          ) + $recorded + @(
+            '```',
+            '',
+            'Both scenes through the same code path: the marker is found in its new colour, the old colour is gone (0 px), and it moved by more than 10% of the width. `LITHICRAFT_REQUIRE_GPU=1`, so a missing adapter would have failed instead of skipping. Same test the Linux software-Vulkan lane runs.'
+          )
+          $block | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
