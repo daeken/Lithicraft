@@ -161,6 +161,24 @@ impl Camera {
     }
 }
 
+/// Uploads one mesh into the vertex and index buffers a draw binds.
+///
+/// Shared by [`Renderer::new`] and [`Renderer::set_mesh`], so replacing geometry
+/// is exactly the upload path the first mesh took.
+fn mesh_buffers(device: &wgpu::Device, mesh: &Mesh) -> (wgpu::Buffer, wgpu::Buffer, u32) {
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("chunk-vertices"),
+        contents: bytemuck::cast_slice(&mesh.vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("chunk-indices"),
+        contents: bytemuck::cast_slice(&mesh.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    (vertex_buffer, index_buffer, mesh.indices.len() as u32)
+}
+
 /// Depth attachment sized to the current target.
 struct DepthTarget {
     width: u32,
@@ -290,16 +308,7 @@ impl Renderer {
             cache: None,
         });
 
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("chunk-vertices"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("chunk-indices"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let (vertex_buffer, index_buffer, index_count) = mesh_buffers(device, mesh);
 
         Self {
             pipeline,
@@ -307,9 +316,23 @@ impl Renderer {
             uniforms,
             vertex_buffer,
             index_buffer,
-            index_count: mesh.indices.len() as u32,
+            index_count,
             depth: None,
         }
+    }
+
+    /// Replaces the geometry [`Self::draw`] draws.
+    ///
+    /// This is the same upload [`Self::new`] performs and nothing else: the
+    /// pipeline, bind group and depth target stay as they are, so a caller that
+    /// only changes geometry pays no pipeline creation. Call it when the mesh
+    /// really changed, not once per frame, and follow it with
+    /// [`Self::set_view_proj`] when the camera moved too.
+    pub fn set_mesh(&mut self, gpu: &Gpu, mesh: &Mesh) {
+        let (vertex_buffer, index_buffer, index_count) = mesh_buffers(&gpu.device, mesh);
+        self.vertex_buffer = vertex_buffer;
+        self.index_buffer = index_buffer;
+        self.index_count = index_count;
     }
 
     /// Replaces the camera matrix; call once per frame, before [`Self::draw`].
@@ -556,7 +579,7 @@ pub fn render_to_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::Mesh;
+    use crate::mesh::{FaceDir, Mesh, VoxelFace};
     use crate::pixels::{MarkerSignature, marker_stats};
     use crate::scene::Scene;
 
@@ -746,6 +769,92 @@ mod tests {
         assert!(
             (dx * dx + dy * dy).sqrt() > (width as f32) * 0.1,
             "marker did not move on screen: {default_center:?} vs {moved_center:?}"
+        );
+    }
+
+    /// Whether the caller said a GPU is mandatory. Shared with the selection
+    /// test in `menu_window`: unset keeps the test self-skipping, `1` fails it.
+    fn require_gpu_or_skip() -> Option<Gpu> {
+        let instance = create_instance();
+        let gpu = match pollster::block_on(Gpu::init(&instance, None)) {
+            Ok(gpu) => gpu,
+            Err(_) => {
+                assert!(
+                    !gpu_required(),
+                    "LITHICRAFT_REQUIRE_GPU=1 but no wgpu adapter for the {} backend",
+                    primary_backend_name()
+                );
+                eprintln!(
+                    "skipping: no wgpu adapter available for the {} backend",
+                    primary_backend_name()
+                );
+                return None;
+            }
+        };
+        assert_eq!(
+            format!("{:?}", gpu.adapter_info.backend),
+            primary_backend_name(),
+            "adapter {:?} is not on this platform's primary backend",
+            gpu.adapter_info.name
+        );
+        Some(gpu)
+    }
+
+    /// One unit face of cell `(0, 0, 0)` facing the camera, in `color`.
+    fn facing_quad(color: [f32; 4]) -> Mesh {
+        Mesh::from_voxel_faces(&[VoxelFace {
+            cell: [0, 0, 0],
+            dir: FaceDir::PosZ,
+            color,
+        }])
+    }
+
+    /// `set_mesh` replaces what one draw covers without a new pipeline: the
+    /// same renderer draws the old quad, then the new one, in the new colour
+    /// and at a new size.
+    #[test]
+    fn set_mesh_swaps_the_drawn_geometry_on_the_primary_backend() {
+        let Some(gpu) = require_gpu_or_skip() else {
+            return;
+        };
+        let camera = Camera {
+            eye: Vec3::new(0.5, 0.5, 4.0),
+            target: Vec3::new(0.5, 0.5, 0.0),
+            up: Vec3::Y,
+            ..Camera::smoke()
+        };
+        let (width, height) = (320, 180);
+        let view_proj = camera.view_proj(width as f32 / height as f32);
+        let first = [0.1, 0.9, 0.2, 1.0];
+        let second = [0.9, 0.1, 0.1, 1.0];
+
+        let mut renderer = Renderer::new(&gpu, COLOR_FORMAT, &facing_quad(first), view_proj);
+        let before = render_offscreen(&gpu, &mut renderer, width, height).expect("first render");
+        assert!(
+            marker_stats(&before, &MarkerSignature::new(first)).count > 500,
+            "the first quad was not drawn"
+        );
+
+        renderer.set_mesh(&gpu, &facing_quad(second));
+        let after = render_offscreen(&gpu, &mut renderer, width, height).expect("second render");
+        assert!(
+            marker_stats(&after, &MarkerSignature::new(second)).count > 500,
+            "set_mesh did not draw the replacement quad"
+        );
+        assert_eq!(
+            marker_stats(&after, &MarkerSignature::new(first)).count,
+            0,
+            "the replaced quad is still on screen"
+        );
+
+        // The depth target and pipeline survive a mesh swap and a new size.
+        let (wide, shallow) = (400, 100);
+        let view_proj = camera.view_proj(wide as f32 / shallow as f32);
+        renderer.set_view_proj(&gpu.queue, view_proj);
+        let resized = render_offscreen(&gpu, &mut renderer, wide, shallow).expect("third render");
+        assert!(
+            marker_stats(&resized, &MarkerSignature::new(second)).count > 200,
+            "the swapped mesh did not survive a resize of the depth target"
         );
     }
 }
