@@ -21,9 +21,12 @@
 //! the scale factors stock desktops use (100%, 125%, 150%, 175%, 200%).
 
 use lithicraft::ui::layout::{EDGE_MARGIN, HEADING_GAP, MENU_WIDTH, PANEL_PADDING, ROW_GAP};
-use lithicraft::ui::paint::{self, BORDER, Image, PALETTE, Rgb, TEXT_INSET, font};
+use lithicraft::ui::paint::{
+    self, BORDER, Image, LABEL_INK, LABEL_VALUE_GUTTER, PALETTE, Rgb, TEXT_INSET, VALUE_INK, font,
+};
 use lithicraft::ui::{
-    Align, InputEvent, Item, Key, Layout, Menu, Point, Rect, Row, Scene, Screen, Size, Style,
+    Align, InputEvent, Item, Key, Layout, Menu, OptionId, Options, Point, Rect, Row, Scene, Screen,
+    Size, Style, Target,
 };
 
 /// Nominal logical viewport sizes, in logical pixels.
@@ -480,10 +483,11 @@ fn check_geometry(scenario: &Scenario, violations: &mut Vec<String>, label: &str
                     label,
                     || format!("no option value for {id:?}"),
                 );
-                // The label and value share the row. Keep a logical-only
-                // disjointness guard at the default options: whole-pixel glyph
-                // rounding at paint time can still change the physical boxes,
-                // which is outside what this layout check asserts.
+                // The label and value share the row. This is a logical-only
+                // guard at the default options: the painted separation, which
+                // has to survive whole-pixel glyph rounding at fractional
+                // scale factors, is asserted by
+                // `label_ink_never_reaches_the_value_ink_in_a_squeezed_row`.
                 let label_item = scenario.scene.items.iter().find(|item| {
                     item.rect == slot.rect
                         && item.style == Style::Label
@@ -850,6 +854,117 @@ fn hit_testing_agrees_with_the_painted_pixels() {
     assert!(
         violations.is_empty(),
         "menu hit-test violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Ink span of one colour inside a painted rectangle, `(left, right)` and
+/// inclusive of the last inked pixel.
+fn ink_span(image: &Image, rect: Rect, ink: Rgb) -> Option<(u32, u32)> {
+    let (left, top, right, bottom) = cells(rect, image.width, image.height);
+    let mut span: Option<(u32, u32)> = None;
+    for y in top..bottom {
+        for x in left..right {
+            if image.pixel(x, y) == ink {
+                span = Some(match span {
+                    Some((low, high)) => (low.min(x), high.max(x)),
+                    None => (x, x),
+                });
+            }
+        }
+    }
+    span
+}
+
+/// The settings screen at `size`, with the Field of View row focused and its
+/// value stepped to `fov` by keyboard alone.
+fn settings_with_fov(size: Size, fov: u16) -> Menu {
+    let mut menu = Menu::new(size);
+    for key in [Key::Down, Key::Enter, Key::Down] {
+        assert_eq!(menu.handle(InputEvent::Key { key, pressed: true }), None);
+    }
+    let delta = i32::from(fov) - i32::from(Options::default().field_of_view);
+    let key = if delta >= 0 { Key::Right } else { Key::Left };
+    for _ in 0..delta.unsigned_abs() / u32::from(Options::FOV_STEP) {
+        // Every step reports the new options to the host.
+        assert!(
+            menu.handle(InputEvent::Key { key, pressed: true })
+                .is_some()
+        );
+    }
+    assert_eq!(menu.screen(), Screen::Settings);
+    assert_eq!(menu.options().field_of_view, fov, "field of view stepping");
+    menu
+}
+
+/// A settings row carries its label and its value as two items over one
+/// rectangle. Paint gives the label its own box, so the label's ink must stop a
+/// gutter short of the value's ink whatever the viewport, the scale factor or
+/// the value's width.
+///
+/// Before that fix the label ran into the value on the squeezed 296-logical-px
+/// column (360x640 portrait): 21 px of overlap at 125% and 43 px at 150% with
+/// the default field of view, and 14 px at 100% with a value of 110.
+#[test]
+fn label_ink_never_reaches_the_value_ink_in_a_squeezed_row() {
+    let mut violations = Vec::new();
+    let mut checked = 0;
+    for case in matrix() {
+        // Only the narrow viewports squeeze the row, so the whole value range is
+        // swept there; the rest only needs the widest value.
+        let squeezed = matches!(
+            case.nominal,
+            (360, 640) | (464, 264) | (480, 270) | (640, 240)
+        );
+        let fovs: &[u16] = if squeezed {
+            &[Options::MIN_FOV, 70, 100, Options::MAX_FOV]
+        } else {
+            &[Options::MAX_FOV]
+        };
+        for &fov in fovs {
+            let label = format!("{:?} fov {fov} {}", Screen::Settings, case.label());
+            if case.physical.0 == 0 || case.physical.1 == 0 {
+                continue;
+            }
+            let menu = settings_with_fov(case.logical, fov);
+            let layout = menu.layout();
+            let scene = menu.scene();
+            let image = paint::render_scene(&scene, case.physical.0, case.physical.1);
+            let scale = PaintScale::new(&scene, image.width, image.height);
+            let gutter = i64::from(scale.length(LABEL_VALUE_GUTTER));
+            for id in [OptionId::Fullscreen, OptionId::FieldOfView] {
+                let row = layout
+                    .rect_of(Target::Option(id))
+                    .expect("both option rows are laid out");
+                let painted = scale.rect(row);
+                let Some((label_left, label_right)) = ink_span(&image, painted, LABEL_INK) else {
+                    push(&mut violations, &label, format!("{id:?} label has no ink"));
+                    continue;
+                };
+                let Some((value_left, value_right)) = ink_span(&image, painted, VALUE_INK) else {
+                    push(&mut violations, &label, format!("{id:?} value has no ink"));
+                    continue;
+                };
+                checked += 1;
+                check(
+                    i64::from(value_left) - i64::from(label_right) >= gutter - 1,
+                    &mut violations,
+                    &label,
+                    || {
+                        format!(
+                            "{id:?}: label ink [{label_left}, {label_right}] is {} px from value ink [{value_left}, {value_right}]; rows start at {:.1}, gutter {gutter}",
+                            i64::from(value_left) - i64::from(label_right),
+                            painted.x
+                        )
+                    },
+                );
+            }
+        }
+    }
+    assert!(checked > 100, "only {checked} rows were measured");
+    assert!(
+        violations.is_empty(),
+        "label/value ink violations:\n{}",
         violations.join("\n")
     );
 }

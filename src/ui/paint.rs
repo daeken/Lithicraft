@@ -17,6 +17,10 @@
 //! and scales by the ratio between the scene's logical size and the requested
 //! pixel size, which is how a high-DPI window keeps its glyphs crisp without
 //! changing the layout.
+//!
+//! Text is drawn at the largest whole glyph scale, at most its style's, that
+//! fits the box the item owns, and clipped to that box. A window too narrow for
+//! a row therefore shrinks its label rather than printing it over the value.
 
 use super::layout::{Rect, Size};
 use super::scene::{Align, Item, Scene, Style};
@@ -29,6 +33,9 @@ pub const TEXT_INSET: u32 = 16;
 pub const HEADING_GLYPH_SCALE: u32 = 4;
 /// Glyph scale for row labels, button labels and values at unit scale.
 pub const BODY_GLYPH_SCALE: u32 = 3;
+/// Minimum clear space at unit scale between the ink of a row label and the
+/// ink of the value that shares its row.
+pub const LABEL_VALUE_GUTTER: u32 = 12;
 /// An opaque 8-bit RGB colour. The menu palette is small and explicit so a
 /// test can prove no foreign imagery reached the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,7 +580,8 @@ pub fn base_glyph_scale(style: Style) -> u32 {
 /// `rect`, `scale` and `inset` are in pixels; [`paint_scene`] is what maps a
 /// scene's logical rectangles onto them. `inset` is how far start- and
 /// end-aligned text sits from the rectangle's edges; centre alignment ignores
-/// it.
+/// it. Glyphs are clipped to `rect`, so text wider than the box it was given
+/// loses its edge pixels instead of painting over whatever sits beside it.
 pub fn draw_text(
     canvas: &mut Image,
     rect: Rect,
@@ -583,6 +591,9 @@ pub fn draw_text(
     inset: f32,
     ink: Rgb,
 ) {
+    let Some(clip) = canvas.cells(rect) else {
+        return;
+    };
     let width = font::text_width(text, scale) as f32;
     let height = font::text_height(scale) as f32;
     let x = match align {
@@ -600,23 +611,86 @@ pub fn draw_text(
         for (row, bits) in rows.iter().enumerate() {
             for column in 0..font::WIDTH {
                 if bits & (1 << (font::WIDTH - 1 - column)) != 0 {
-                    canvas.fill_rect(
-                        Rect::new(
-                            origin + (column * scale) as f32,
-                            y + (row as u32 * scale) as f32,
-                            scale as f32,
-                            scale as f32,
-                        ),
-                        ink,
+                    let cell = Rect::new(
+                        origin + (column * scale) as f32,
+                        y + (row as u32 * scale) as f32,
+                        scale as f32,
+                        scale as f32,
                     );
+                    if let Some(visible) = clip_to_cells(cell, clip) {
+                        canvas.fill_rect(visible, ink);
+                    }
                 }
             }
         }
     }
 }
 
+/// Intersect a pixel rectangle with cells `(left, top, right, bottom)`,
+/// rounding the way [`Image::cells`] does. `None` when nothing survives.
+fn clip_to_cells(rect: Rect, cells: (u32, u32, u32, u32)) -> Option<Rect> {
+    let round = |value: f32| -> i64 {
+        if value.is_finite() {
+            value.round() as i64
+        } else {
+            0
+        }
+    };
+    let left = round(rect.x).max(i64::from(cells.0));
+    let top = round(rect.y).max(i64::from(cells.1));
+    let right = round(rect.right()).min(i64::from(cells.2));
+    let bottom = round(rect.bottom()).min(i64::from(cells.3));
+    (right > left && bottom > top).then(|| {
+        Rect::new(
+            left as f32,
+            top as f32,
+            (right - left) as f32,
+            (bottom - top) as f32,
+        )
+    })
+}
+
+/// The pixel box a text item may paint into.
+///
+/// An option row carries its label and its value as two items over one
+/// rectangle. The label's box therefore ends a gutter before the value's ink
+/// starts, so a narrow window squeezes the label instead of overprinting the
+/// value with it.
+fn text_box(item: &Item, scene: &Scene, rect: Rect, scale: Scale) -> Rect {
+    if item.style != Style::Label {
+        return rect;
+    }
+    let Some(value) = scene.items.iter().find(|other| {
+        other.style == Style::Value && other.rect == item.rect && other.text.is_some()
+    }) else {
+        return rect;
+    };
+    let value_text = value.text.as_deref().unwrap_or_default();
+    let value_glyph = scale.length(base_glyph_scale(Style::Value));
+    let inset = TEXT_INSET as f32 * scale.unit;
+    let limit = rect.right()
+        - inset
+        - font::text_width(value_text, value_glyph) as f32
+        - scale.length(LABEL_VALUE_GUTTER) as f32;
+    Rect::new(rect.x, rect.y, (limit - rect.x).max(0.0), rect.height)
+}
+
+/// The largest whole glyph scale at most `base` whose glyphs fit across `box`
+/// once the alignment's inset is taken out.
+fn fitted_glyph_scale(text: &str, box_rect: Rect, base: u32, align: Align, inset: f32) -> u32 {
+    let room = match align {
+        Align::Start | Align::End => (box_rect.width - inset).max(0.0),
+        Align::Center => box_rect.width.max(0.0),
+    };
+    let mut glyph = base.max(1);
+    while glyph > 1 && font::text_width(text, glyph) as f32 > room {
+        glyph -= 1;
+    }
+    glyph
+}
+
 /// Paint one display-list item.
-fn paint_item(item: &Item, canvas: &mut Image, scale: Scale) {
+fn paint_item(item: &Item, scene: &Scene, canvas: &mut Image, scale: Scale) {
     if item.style == Style::Backdrop {
         // The backdrop is the one item that must always cover the target, even
         // when the scene was laid out for a stale or degenerate size.
@@ -635,23 +709,25 @@ fn paint_item(item: &Item, canvas: &mut Image, scale: Scale) {
         return;
     };
     let ink = ink_for(item.style).expect("a style that carries text has an ink colour");
-    let glyph = scale.length(base_glyph_scale(item.style));
-    draw_text(
-        canvas,
-        rect,
+    let inset = TEXT_INSET as f32 * scale.unit;
+    let box_rect = text_box(item, scene, rect, scale);
+    let glyph = fitted_glyph_scale(
         text,
-        glyph,
+        box_rect,
+        scale.length(base_glyph_scale(item.style)),
         item.align,
-        TEXT_INSET as f32 * scale.unit,
-        ink,
+        inset,
     );
+    draw_text(canvas, box_rect, text, glyph, item.align, inset, ink);
 
     // A short accent rule under the heading; a paint-side decoration, not part
     // of the display list.
     if item.style == Style::Heading {
         let width = font::text_width(text, glyph) as f32;
-        let x = rect.x + (rect.width - width) * 0.5;
-        let y = rect.y + (rect.height + font::text_height(glyph) as f32) * 0.5 + 4.0 * scale.unit;
+        let x = box_rect.x + (box_rect.width - width) * 0.5;
+        let y = box_rect.y
+            + (box_rect.height + font::text_height(glyph) as f32) * 0.5
+            + 4.0 * scale.unit;
         canvas.fill_rect(Rect::new(x, y, width, scale.length(BORDER) as f32), ACCENT);
     }
 }
@@ -664,7 +740,7 @@ fn paint_item(item: &Item, canvas: &mut Image, scale: Scale) {
 pub fn paint_scene(scene: &Scene, canvas: &mut Image) {
     let scale = Scale::new(scene.size, canvas.width, canvas.height);
     for item in &scene.items {
-        paint_item(item, canvas, scale);
+        paint_item(item, scene, canvas, scale);
     }
 }
 
@@ -679,7 +755,7 @@ pub fn render_scene(scene: &Scene, width: u32, height: u32) -> Image {
 mod tests {
     use super::*;
     use crate::ui::layout::Size;
-    use crate::ui::{Button, InputEvent, Key, Menu, OptionId, Screen, Target};
+    use crate::ui::{Button, InputEvent, Key, Menu, OptionId, Options, Screen, Target};
 
     fn title_menu() -> Menu {
         Menu::new(Size {
@@ -852,6 +928,115 @@ mod tests {
         assert_eq!(fill_colour(&one, play), fill_colour(&two, doubled));
         assert_eq!(one.pixel(0, 0), two.pixel(0, 0));
         assert_eq!(one.pixel(959, 539), two.pixel(1919, 1077));
+    }
+
+    /// Ink bounds of one colour inside `rect`, as `(left, right)`, inclusive.
+    fn ink_span(image: &Image, rect: Rect, ink: Rgb) -> Option<(u32, u32)> {
+        let (left, top, right, bottom) = image.cells(rect)?;
+        let mut span: Option<(u32, u32)> = None;
+        for y in top..bottom {
+            for x in left..right {
+                if image.pixel(x, y) == ink {
+                    span = Some(match span {
+                        Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                        None => (x, x),
+                    });
+                }
+            }
+        }
+        span
+    }
+
+    /// A settings menu at `size`, with the Field of View row focused and its
+    /// value stepped to `fov`.
+    fn settings_at(size: Size, fov: u16) -> Menu {
+        let mut menu = Menu::new(size);
+        for key in [Key::Down, Key::Enter, Key::Down] {
+            assert_eq!(menu.handle(InputEvent::Key { key, pressed: true }), None);
+        }
+        let steps = i32::from(fov) - i32::from(Options::default().field_of_view);
+        let key = if steps >= 0 { Key::Right } else { Key::Left };
+        for _ in 0..steps.unsigned_abs() / u32::from(Options::FOV_STEP) {
+            menu.handle(InputEvent::Key { key, pressed: true });
+        }
+        assert_eq!(menu.screen(), Screen::Settings);
+        menu
+    }
+
+    #[test]
+    fn text_is_clipped_to_the_box_it_is_given() {
+        // A box far too small for the string: every glyph pixel lands inside it
+        // and nothing spills into the surrounding pixels.
+        let mut image = Image::new(200, 40);
+        let box_rect = Rect::new(20.0, 10.0, 40.0, 20.0);
+        draw_text(
+            &mut image,
+            box_rect,
+            "Field of View",
+            3,
+            Align::Start,
+            0.0,
+            LABEL_INK,
+        );
+        assert!(image.count(box_rect, LABEL_INK) > 0, "nothing was drawn");
+        let inked = image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| Rgb(pixel[0], pixel[1], pixel[2]) == LABEL_INK)
+            .count();
+        assert_eq!(
+            inked,
+            image.count(box_rect, LABEL_INK),
+            "ink escaped the box"
+        );
+    }
+
+    /// A row is squeezed by the window, not by the glyphs: the label yields to
+    /// the value instead of painting over it. Before the label was given its
+    /// own box, whole-pixel glyph rounding at 125% and 150% pushed its ink 21
+    /// and 43 pixels into the value.
+    #[test]
+    fn a_narrow_row_keeps_the_label_clear_of_the_value() {
+        for (size, width, height) in [
+            (
+                Size {
+                    width: 288.0,
+                    height: 512.0,
+                },
+                450,
+                800,
+            ),
+            (
+                Size {
+                    width: 360.0,
+                    height: 640.0,
+                },
+                360,
+                640,
+            ),
+        ] {
+            for fov in [Options::default().field_of_view, Options::MAX_FOV] {
+                let menu = settings_at(size, fov);
+                let layout = menu.layout();
+                let scene = menu.scene();
+                let row = layout
+                    .rect_of(Target::Option(OptionId::FieldOfView))
+                    .expect("the field of view row is laid out");
+                let image = render_scene(&scene, width, height);
+                let scale = Scale::new(scene.size, width, height);
+                let painted = scale.rect(row);
+                let label = ink_span(&image, painted, LABEL_INK).expect("label ink");
+                let value = ink_span(&image, painted, VALUE_INK).expect("value ink");
+                assert!(
+                    label.1 < value.0,
+                    "{}x{} at fov {fov}: label ink {label:?} reaches value ink {value:?}",
+                    size.width,
+                    size.height
+                );
+            }
+        }
     }
 
     #[test]
