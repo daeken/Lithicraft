@@ -33,6 +33,20 @@
 //!   nothing here joins a network or pretends one is reachable.
 //! * No text entry, gamepad, touch or scrolling yet.
 //!
+//! # Keys
+//!
+//! Up/Down move focus one row and wrap; Tab and Shift+Tab
+//! ([`Key::Tab`], [`Key::BackTab`]) do the same, because a single column of
+//! rows is the only thing Tab could cycle through here. Home/End jump to the
+//! first/last row of the current screen without wrapping. Left/Right change
+//! the focused option, Enter/Space activate it, Escape goes back (or quits
+//! from the title). Every row stays reachable with the arrows alone.
+//!
+//! Reachability is up to the host's mapping: this module only sees the
+//! semantic [`Key`] values a host sends, so a host that never translates a
+//! physical key to [`Key::Tab`], [`Key::BackTab`], [`Key::Home`] or [`Key::End`]
+//! leaves those keys inert in its window even though the menu routes them.
+//!
 //! # Coordinates
 //!
 //! Logical pixels, origin at the top-left corner, y downward — the convention
@@ -295,12 +309,22 @@ impl Menu {
     fn key(&mut self, key: Key) -> Option<Action> {
         let layout = self.layout();
         match key {
-            Key::Up => {
+            // A single column of rows is all this menu has, so Tab cycles
+            // exactly what the arrows walk: same order, same wrap-around.
+            Key::Up | Key::BackTab => {
                 self.move_focus(&layout, -1);
                 None
             }
-            Key::Down => {
+            Key::Down | Key::Tab => {
                 self.move_focus(&layout, 1);
+                None
+            }
+            Key::Home => {
+                self.focus_to(&layout, 0);
+                None
+            }
+            Key::End => {
+                self.focus_to(&layout, usize::MAX);
                 None
             }
             Key::Left => self.step_focused(&layout, -1),
@@ -322,6 +346,19 @@ impl Menu {
         let screen = self.screen.index();
         let current = self.focus[screen].min(count - 1) as isize;
         self.focus[screen] = (current + delta).rem_euclid(count as isize) as usize;
+    }
+
+    /// Put keyboard focus on `index` of the current screen, clamped to the
+    /// rows that exist.
+    ///
+    /// Home and End jump without wrapping: asking for a row past either edge
+    /// lands on the edge and leaves the other rows alone.
+    fn focus_to(&mut self, layout: &Layout, index: usize) {
+        let count = layout.targets.len();
+        if count == 0 {
+            return;
+        }
+        self.focus[self.screen.index()] = index.min(count - 1);
     }
 
     /// Adjust the focused row if it is an option row.
@@ -547,6 +584,67 @@ mod tests {
         }
         assert_eq!(press(&mut menu, Key::Up), None);
         assert_eq!(menu.focused(), Some(Target::Button(Button::Quit)));
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle_focus_and_wrap() {
+        let mut menu = menu();
+        for expected in [Button::Settings, Button::Quit, Button::Play] {
+            assert_eq!(press(&mut menu, Key::Tab), None);
+            assert_eq!(menu.focused(), Some(Target::Button(expected)));
+        }
+        for expected in [Button::Quit, Button::Settings, Button::Play] {
+            assert_eq!(press(&mut menu, Key::BackTab), None);
+            assert_eq!(menu.focused(), Some(Target::Button(expected)));
+        }
+
+        // The settings rows cycle the same way, and cycling never edits an
+        // option: only Left/Right and activation do.
+        open_settings(&mut menu);
+        assert_eq!(menu.focused(), Some(Target::Option(OptionId::Fullscreen)));
+        for expected in [
+            Target::Option(OptionId::FieldOfView),
+            Target::Button(Button::Back),
+            Target::Option(OptionId::Fullscreen),
+        ] {
+            assert_eq!(press(&mut menu, Key::Tab), None);
+            assert_eq!(menu.focused(), Some(expected));
+        }
+        assert_eq!(menu.options(), Options::default());
+        assert_eq!(press(&mut menu, Key::BackTab), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Back)));
+
+        // Releases are inert, like every other key.
+        assert_eq!(release(&mut menu, Key::Tab), None);
+        assert_eq!(release(&mut menu, Key::BackTab), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Back)));
+        assert_eq!(menu.screen(), Screen::Settings);
+    }
+
+    #[test]
+    fn home_and_end_jump_to_the_first_and_last_row() {
+        let mut menu = menu();
+        // End lands on the last row, and that row is what Enter activates.
+        assert_eq!(press(&mut menu, Key::End), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Quit)));
+        assert_eq!(press(&mut menu, Key::Enter), Some(Action::Quit));
+        // Jumping past either edge stays on the edge instead of wrapping.
+        assert_eq!(press(&mut menu, Key::End), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Quit)));
+        assert_eq!(press(&mut menu, Key::Home), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Play)));
+        assert_eq!(press(&mut menu, Key::Home), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Play)));
+
+        // The same jumps on the settings screen, without touching an option.
+        open_settings(&mut menu);
+        assert_eq!(menu.focused(), Some(Target::Option(OptionId::Fullscreen)));
+        assert_eq!(press(&mut menu, Key::End), None);
+        assert_eq!(menu.focused(), Some(Target::Button(Button::Back)));
+        assert_eq!(press(&mut menu, Key::Home), None);
+        assert_eq!(menu.focused(), Some(Target::Option(OptionId::Fullscreen)));
+        assert_eq!(menu.options(), Options::default());
+        assert_eq!(menu.screen(), Screen::Settings);
     }
 
     #[test]
