@@ -1,0 +1,7 @@
+# Bedrock Disconnect payload: unresolved field encoding
+
+The [Mojang v1.26.66 release](https://github.com/Mojang/bedrock-protocol-docs/releases/tag/v1.26.66) identifies `Disconnect` as packet 5. Its `metadata.zip` (SHA-256 `039b33d9b5d4610517a054637be35d17edc13c3071eb4ddc8412925b81830c8d`) orders a compressed `int32` reason before `Messages`. The [primitive docs](https://mojang.github.io/bedrock-protocol-docs/1.26.66/primitives/) define that integer encoding as ZigZag varint. The reason enum has explicit values 0–150. The non-null messages object contains two strings, each specified as varuint byte length followed by content.
+
+The [packet docs](https://mojang.github.io/bedrock-protocol-docs/1.26.66/packets/disconnect-packet/) do not establish how to distinguish the messages object from `null` on the wire. The metadata's `x-control-value-type: uint32` and `oneOf` array do not suffice: PlayerList uses the same annotation but has a `uint8` action tag and a variant order that differs from its action values. Mojang's `developer_notes/us1404358.md` describes one-byte optional presence flags but does not establish that `Disconnect.Messages` uses that representation.
+
+There is no decoder for this packet yet. Confirm the selection encoding from authoritative wire documentation or an authorized, version-matched observation before implementing it. Do not try competing layouts as a fallback or retain server-provided message text in diagnostic logs. The `PlayStatus` payload decoder is separate and is still fixture-tested only.
