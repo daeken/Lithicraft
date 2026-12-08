@@ -53,6 +53,14 @@
 //! is no supply of blocks either — the solid count after a move is the one it had
 //! before it.
 //!
+//! # Feedback in the title bar
+//!
+//! The window title always says whether a block is held (and from where), what the
+//! last action did, and how many solid cells the committed revision has, so the
+//! state stays visible even when the surface is occluded. It is rewritten only
+//! when that text changes; a still frame makes no window call. A refusal shows the
+//! same reason the log line carries.
+//!
 //! # Where you start
 //!
 //! [`OfflineHill::spawn`] puts the player on top of the marker block. That is the
@@ -141,7 +149,9 @@ use lithicraft::offline_motion::{
 };
 
 use crate::mesh::{FaceDir, Mesh, VoxelFace};
-use crate::offline_hill::{EditError, OfflineHill, Placement, REACH, Removal, Restore};
+use crate::offline_hill::{
+    EditError, OfflineHill, PendingRemoval, Placement, REACH, Removal, Restore,
+};
 use crate::render::{Camera, Gpu, Renderer};
 use crate::voxel_fixture::{Cell, FixturePair};
 
@@ -429,6 +439,68 @@ impl EditStatus {
                 format!("respawned at {feet:?}; {solid_count} solid cells")
             }
         }
+    }
+}
+
+/// A short, single-line summary of an edit, for the window title.
+impl EditStatus {
+    /// What happened, in a few words: the cell and index, no counts or advice.
+    pub fn headline(&self) -> String {
+        match self {
+            Self::Removed { cell, index } => format!("removed palette index {index} from {cell:?}"),
+            Self::Placed { cell, index, .. } => format!("placed palette index {index} at {cell:?}"),
+            Self::Restored { cell, index } => format!("restored palette index {index} at {cell:?}"),
+            Self::Refused(error) => format!("refused: {error}"),
+            Self::Respawned { feet } => {
+                format!("respawned at ({:.1}, {:.1}, {:.1})", feet.x, feet.y, feet.z)
+            }
+        }
+    }
+}
+
+/// The text the hill window's title bar shows, and what it last showed.
+///
+/// The title bar is the one piece of feedback that stays visible when the surface
+/// cannot present (an occluded window, or a session with no desktop), so the held
+/// block and the last action are reported there instead of through a new GPU
+/// overlay or emulated text. [`Title::update`] hands the window text only when it
+/// differs from what it already shows, so a still frame never talks to the window
+/// server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Title {
+    /// The text last given to the window, if any.
+    shown: Option<String>,
+}
+
+impl Title {
+    /// The title for one session state: the held block, the last result and the
+    /// committed solid count.
+    pub fn text(
+        pending: Option<PendingRemoval>,
+        last: Option<&EditStatus>,
+        solid_count: usize,
+    ) -> String {
+        let held = match pending {
+            Some(pending) => format!(
+                "holding palette index {} from {:?}",
+                pending.index, pending.cell
+            ),
+            None => String::from("nothing held"),
+        };
+        let last = match last {
+            Some(status) => status.headline(),
+            None => String::from("no action yet"),
+        };
+        format!("Lithicraft hill - {held} - last: {last} - {solid_count} solid cells")
+    }
+
+    /// The text to give the window, or `None` when it already shows it.
+    pub fn update(&mut self, text: String) -> Option<String> {
+        if self.shown.as_deref() == Some(text.as_str()) {
+            return None;
+        }
+        self.shown = Some(text.clone());
+        Some(text)
     }
 }
 
@@ -1242,6 +1314,8 @@ fn run_window(options: Options) -> Result<()> {
         last_frame: Instant::now(),
         ticks: 0,
         presented: 0,
+        last_status: None,
+        title: Title::default(),
         failure: None,
     };
     event_loop
@@ -1414,6 +1488,11 @@ struct App {
     /// Redraws handled, whether or not a frame could be presented.
     ticks: u32,
     presented: u32,
+    /// The last edit outcome, kept because the title bar is updated from it long
+    /// after [`Play::take_status`] consumed it.
+    last_status: Option<EditStatus>,
+    /// What the title bar shows, so it is only rewritten when it changes.
+    title: Title,
     /// The first failure that ended the run.
     ///
     /// The event loop stops by exiting, which reports success, so the failure is
@@ -1447,51 +1526,50 @@ impl App {
 
     /// One redraw: advance, upload at most once, draw, and decide whether to run on.
     fn step(&mut self) -> Result<Step> {
-        let App {
-            options,
-            play,
-            state,
-            last_frame,
-            ticks,
-            presented,
-            ..
-        } = self;
         // A redraw before the window exists yet does nothing, but it must not end
         // the run: `resumed` is what creates the window.
-        let Some(state) = state.as_mut() else {
+        if self.state.is_none() {
             return Ok(Step::Continue);
-        };
-        let frames = options.frames;
-        if frames > 0 && *ticks >= frames {
+        }
+        let frames = self.options.frames;
+        if frames > 0 && self.ticks >= frames {
             return Ok(Step::Stop);
         }
-        *ticks += 1;
+        self.ticks += 1;
 
         let now = Instant::now();
-        let delta = now.duration_since(*last_frame).as_secs_f32();
-        *last_frame = now;
-        play.advance(delta);
-        if let Some(status) = play.take_status() {
-            println!("hill: {}", status.describe(play.hill().solid_count()));
+        let delta = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        self.play.advance(delta);
+        take_status(&mut self.play, &mut self.last_status);
+        {
+            let state = self.state.as_ref().expect("checked above");
+            publish_title(
+                &mut self.title,
+                state,
+                &self.play,
+                self.last_status.as_ref(),
+            );
         }
 
+        let state = self.state.as_mut().expect("checked above");
         // One upload per committed revision or highlight change; a still frame
         // re-uses the buffers it already has.
-        let key = play.mesh_key();
+        let key = self.play.mesh_key();
         if state.uploaded != Some(key) {
-            state.renderer.set_mesh(&state.gpu, &play.draw_mesh());
+            state.renderer.set_mesh(&state.gpu, &self.play.draw_mesh());
             state.uploaded = Some(key);
         }
         let aspect = state.config.width as f32 / state.config.height.max(1) as f32;
         state
             .renderer
-            .set_view_proj(&state.gpu.queue, play.camera().view_proj(aspect));
+            .set_view_proj(&state.gpu.queue, self.play.camera().view_proj(aspect));
 
         if state.draw().context("drawing a frame")? {
-            *presented += 1;
+            self.presented += 1;
         }
 
-        match frame_limit(frames, *ticks, *presented) {
+        match frame_limit(frames, self.ticks, self.presented) {
             FrameLimit::Running => {
                 state.window.request_redraw();
                 Ok(Step::Continue)
@@ -1499,8 +1577,8 @@ impl App {
             FrameLimit::Reached => {
                 println!(
                     "hill: {} redraw(s), {} frame(s) presented at {}x{} on {} ({:?})",
-                    *ticks,
-                    *presented,
+                    self.ticks,
+                    self.presented,
                     state.config.width,
                     state.config.height,
                     state.gpu.adapter_info.name,
@@ -1511,19 +1589,41 @@ impl App {
             FrameLimit::ReachedWithoutFrame => {
                 println!(
                     "hill: {} redraw(s), 0 frame(s) presented at {}x{} on {} ({:?})",
-                    *ticks,
+                    self.ticks,
                     state.config.width,
                     state.config.height,
                     state.gpu.adapter_info.name,
                     state.gpu.adapter_info.backend
                 );
                 anyhow::bail!(
-                    "--frames {frames} handled {ticks} redraw(s) but presented no frame: the window \
+                    "--frames {frames} handled {} redraw(s) but presented no frame: the window \
                      is occluded or this session has no desktop; pass --out PATH for the \
-                     authoritative offscreen capture, or drop --frames for an interactive run"
+                     authoritative offscreen capture, or drop --frames for an interactive run",
+                    self.ticks
                 )
             }
         }
+    }
+}
+
+/// Prints the recorded outcome and keeps it for the window title, if there was one.
+fn take_status(play: &mut Play, last: &mut Option<EditStatus>) {
+    if let Some(status) = play.take_status() {
+        println!("hill: {}", status.describe(play.hill().solid_count()));
+        *last = Some(status);
+    }
+}
+
+/// Puts the held block and the last result in the window title.
+///
+/// The window is only touched when that text changed, so a still frame makes no
+/// window call. The printed line is what an occluded or desktopless run can be
+/// checked against, since its title bar cannot be seen.
+fn publish_title(title: &mut Title, state: &WindowState, play: &Play, last: Option<&EditStatus>) {
+    let text = Title::text(play.hill().pending(), last, play.hill().solid_count());
+    if let Some(text) = title.update(text) {
+        state.window.set_title(&text);
+        println!("hill: title: {text}");
     }
 }
 
@@ -1577,6 +1677,16 @@ impl ApplicationHandler for App {
                 );
                 self.state = Some(state);
                 self.last_frame = Instant::now();
+                // The title bar carries the held block and the last result from
+                // the first frame on, before any redraw can present.
+                if let Some(state) = self.state.as_ref() {
+                    publish_title(
+                        &mut self.title,
+                        state,
+                        &self.play,
+                        self.last_status.as_ref(),
+                    );
+                }
                 window.request_redraw();
             }
             Err(error) => {
@@ -1637,9 +1747,13 @@ impl ApplicationHandler for App {
                 if let Some(action) = action_for(&event.logical_key) {
                     let pressed = event.state == ElementState::Pressed;
                     self.play.on_key(action, pressed);
-                    if let Some(status) = self.play.take_status() {
-                        println!("hill: {}", status.describe(self.play.hill().solid_count()));
-                    }
+                    take_status(&mut self.play, &mut self.last_status);
+                    publish_title(
+                        &mut self.title,
+                        state,
+                        &self.play,
+                        self.last_status.as_ref(),
+                    );
                 }
                 state.window.request_redraw();
             }
@@ -1717,6 +1831,14 @@ mod tests {
             (actual - expected).abs() < 1.0e-4,
             "expected {expected}, got {actual}"
         );
+    }
+    /// What [`App::publish_title`] would hand the window for this state.
+    fn publish(title: &mut Title, play: &Play, last: Option<&EditStatus>) -> Option<String> {
+        title.update(Title::text(
+            play.hill().pending(),
+            last,
+            play.hill().solid_count(),
+        ))
     }
 
     /// Whether two colours are the same hue, ignoring the renderer's shading.
@@ -2202,6 +2324,162 @@ mod tests {
         assert_eq!(play.hill().index(placed), Some(4));
         assert_eq!(play.hill().index(marker), Some(AIR));
         assert_eq!(play.hill().solid_count(), 948);
+    }
+
+    #[test]
+    fn the_title_bar_says_what_is_held_and_what_last_happened() {
+        let mut play = play();
+        let mut title = Title::default();
+
+        // Before anything happens the title says so, and it is set once.
+        let first = publish(&mut title, &play, None).expect("the first title is new");
+        assert!(first.contains("nothing held"), "{first}");
+        assert!(first.contains("last: no action yet"), "{first}");
+        assert!(first.contains("948 solid cells"), "{first}");
+        assert!(
+            publish(&mut title, &play, None).is_none(),
+            "the same text is never given to the window twice"
+        );
+
+        // R records what it took, and the title names the cell and index.
+        play.on_key(Action::Remove, true);
+        let removed = play.take_status().expect("R records its outcome");
+        let holding = publish(&mut title, &play, Some(&removed)).expect("holding is a change");
+        assert!(
+            holding.contains("holding palette index 4 from [8, 6, 8]"),
+            "{holding}"
+        );
+        assert!(
+            holding.contains("last: removed palette index 4 from [8, 6, 8]"),
+            "{holding}"
+        );
+        assert!(holding.contains("947 solid cells"), "{holding}");
+
+        // A refused press keeps the held block visible and carries the reason.
+        play.on_key(Action::Remove, false);
+        play.on_key(Action::Remove, true);
+        let refused = play.take_status().expect("a fresh R is refused");
+        let shown = publish(&mut title, &play, Some(&refused)).expect("a refusal is a change");
+        assert!(
+            shown.contains("holding palette index 4 from [8, 6, 8]"),
+            "{shown}"
+        );
+        assert!(shown.contains("last: refused: "), "{shown}");
+        assert!(
+            shown.contains(&EditError::AlreadyPending.to_string()),
+            "{shown}"
+        );
+
+        // P uses the block up: the title goes back to nothing held, and names
+        // where it went.
+        play.on_key(Action::Remove, false);
+        play.on_key(Action::Place, true);
+        let placed = play.take_status().expect("P records its outcome");
+        let settled = publish(&mut title, &play, Some(&placed)).expect("placing is a change");
+        assert!(settled.contains("nothing held"), "{settled}");
+        assert!(
+            settled.contains("last: placed palette index 4 at [8, 6, 8]"),
+            "{settled}"
+        );
+        assert!(settled.contains("948 solid cells"), "{settled}");
+    }
+
+    #[test]
+    fn a_key_repeat_does_not_retitle_the_window() {
+        let mut play = play();
+        let mut title = Title::default();
+        let mut last: Option<EditStatus> = None;
+        assert!(publish(&mut title, &play, last.as_ref()).is_some());
+
+        play.on_key(Action::Remove, true);
+        last = play.take_status();
+        assert!(publish(&mut title, &play, last.as_ref()).is_some());
+        assert!(
+            publish(&mut title, &play, last.as_ref()).is_none(),
+            "a still frame leaves the title alone"
+        );
+
+        // The OS repeat of a held key is not a press: no outcome is recorded, so
+        // there is nothing new to show.
+        play.on_key(Action::Remove, true);
+        assert!(play.take_status().is_none(), "a repeat records nothing");
+        assert!(
+            publish(&mut title, &play, last.as_ref()).is_none(),
+            "a key repeat must not rewrite the title"
+        );
+
+        // A fresh press (release, then press) is refused, and that is a change.
+        play.on_key(Action::Remove, false);
+        play.on_key(Action::Remove, true);
+        last = play.take_status();
+        assert!(last.is_some(), "a fresh press records its refusal");
+        assert!(
+            publish(&mut title, &play, last.as_ref()).is_some(),
+            "a new outcome retitles the window once"
+        );
+        assert!(publish(&mut title, &play, last.as_ref()).is_none());
+    }
+
+    #[test]
+    fn every_outcome_has_a_short_single_line_headline() {
+        assert_eq!(
+            EditStatus::Removed {
+                cell: [1, 2, 3],
+                index: 4
+            }
+            .headline(),
+            "removed palette index 4 from [1, 2, 3]"
+        );
+        assert_eq!(
+            EditStatus::Placed {
+                cell: [1, 2, 3],
+                index: 4,
+                from: [0, 0, 0]
+            }
+            .headline(),
+            "placed palette index 4 at [1, 2, 3]"
+        );
+        assert_eq!(
+            EditStatus::Restored {
+                cell: [1, 2, 3],
+                index: 4
+            }
+            .headline(),
+            "restored palette index 4 at [1, 2, 3]"
+        );
+        assert_eq!(
+            EditStatus::Respawned {
+                feet: Vec3::new(7.5, 6.0, 7.5)
+            }
+            .headline(),
+            "respawned at (7.5, 6.0, 7.5)"
+        );
+
+        // Every refusal names its own reason, and every headline is one bounded
+        // line so a title bar cannot be filled with a paragraph.
+        for error in [
+            EditError::NothingPending,
+            EditError::Miss,
+            EditError::NoFace,
+            EditError::OutsideWorld,
+            EditError::Occupied,
+            EditError::PlayerOverlap,
+        ] {
+            let line = EditStatus::Refused(error).headline();
+            assert!(line.contains(&error.to_string()), "{line}");
+            assert!(!line.contains('\n'), "{line}");
+            assert!(line.len() < 120, "{line}");
+        }
+        let title = Title::text(
+            Some(PendingRemoval {
+                cell: [8, 6, 8],
+                index: 4,
+            }),
+            Some(&EditStatus::Refused(EditError::Miss)),
+            947,
+        );
+        assert!(!title.contains('\n'));
+        assert!(title.len() < 200, "{title}");
     }
 
     #[test]
