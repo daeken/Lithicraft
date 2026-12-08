@@ -18,10 +18,11 @@
 //! arrow keys turn it (left/right yaw, up/down pitch) through the offline motion
 //! model, and every step is resolved against a collision grid built from the
 //! same scene data the mesh is drawn from, so a slab that is drawn is a slab
-//! that blocks. The player starts standing on the lowest slab, turned toward the
-//! marker. Escape returns to the menu and releases every held key, and losing
-//! window focus does the same, so a dropped key-up cannot leave the walker
-//! moving; pressing Play again resumes the last pose.
+//! that blocks. Space jumps from a slab the walker is standing on. The player
+//! starts standing on the lowest slab, turned toward the marker. Escape returns
+//! to the menu and releases every held key, and losing window focus does the
+//! same, so a dropped key-up cannot leave the walker moving; pressing Play again
+//! resumes the last pose.
 //!
 //! Look can also come from the mouse, without taking the pointer away from the
 //! desktop. Holding the left button in the scene and dragging turns the view by
@@ -39,7 +40,13 @@
 //! lowest slab's bottom — so walking off the outermost edge leaves nothing to
 //! stand on. Rather than invent an invisible floor, that fall continues below
 //! the grid and the fixture resets the walker to the spawn pose at an explicit
-//! documented depth ([`FALL_RESET_DEPTH`]). There is no jump and no step-up yet.
+//! documented depth ([`FALL_RESET_DEPTH`]).
+//!
+//! Space jumps, but only from slab support: one press starts one hop, the rise
+//! is swept up in bounded steps so a slab overhead caps the head instead of
+//! being passed through, and the same gravity brings the walker back down onto
+//! the slab it left. Holding Space does not hop again, pressing it in the air
+//! does nothing, and there is no step-up, so a hop cannot mount a higher slab.
 //!
 //! Settings are applied to the things they name: the field of view becomes the
 //! scene camera's vertical FOV and fullscreen asks the window for borderless
@@ -159,8 +166,9 @@ const _: () = assert!(MOUSE_LOOK_RADIANS_PER_PIXEL > 0.0 && MAX_MOUSE_LOOK_PER_S
 
 /// A physical key the offline scene reacts to.
 ///
-/// Movement is W/A/S/D; looking is the arrow keys. The menu keeps its own use
-/// of the arrows, so these actions only apply while [`View::Scene`] is showing.
+/// Movement is W/A/S/D, looking is the arrow keys and jumping is Space. The
+/// menu keeps its own use of the arrows and of Space, so these actions only
+/// apply while [`View::Scene`] is showing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneKey {
     Forward,
@@ -171,6 +179,7 @@ pub enum SceneKey {
     LookRight,
     LookUp,
     LookDown,
+    Jump,
 }
 
 /// The scene action a winit key means, if the scene routes it.
@@ -198,6 +207,7 @@ fn scene_key(key: &Key) -> Option<SceneKey> {
         Key::Named(NamedKey::ArrowRight) => Some(SceneKey::LookRight),
         Key::Named(NamedKey::ArrowUp) => Some(SceneKey::LookUp),
         Key::Named(NamedKey::ArrowDown) => Some(SceneKey::LookDown),
+        Key::Named(NamedKey::Space) => Some(SceneKey::Jump),
         _ => None,
     }
 }
@@ -220,6 +230,16 @@ pub const GRAVITY: f32 = 24.0;
 /// frame asks for at most one bounded vertical step and cannot step over a slab.
 pub const MAX_FALL_SPEED: f32 = 4.0;
 
+/// Upward speed a jump starts with, in world units per second.
+///
+/// The bound mirrors [`MAX_FALL_SPEED`]: [`JUMP_SPEED`] times
+/// [`MAX_STEP_SECONDS`] is exactly [`MAX_SWEEP_DISTANCE`], so the longest frame
+/// the fixture accepts asks for at most one bounded upward sweep. [`GRAVITY`]
+/// spends the speed in about a sixth of a second and the hop peaks roughly a
+/// third of a world unit above the slab it left — a fixture hop, not a claim
+/// about Bedrock's jump.
+pub const JUMP_SPEED: f32 = 4.0;
+
 /// How far below the lowest drawn slab a fall may go before the fixture puts the
 /// walker back at the spawn pose.
 ///
@@ -233,6 +253,8 @@ pub const FALL_RESET_DEPTH: f32 = 4.0;
 // sweep's own clipping can never silently shorten a fall.
 const _: () =
     assert!(MAX_FALL_SPEED > 0.0 && MAX_FALL_SPEED * MAX_STEP_SECONDS <= MAX_SWEEP_DISTANCE);
+// The same bound holds for a jump: the fastest rise also fits one sweep.
+const _: () = assert!(JUMP_SPEED > 0.0 && JUMP_SPEED * MAX_STEP_SECONDS <= MAX_SWEEP_DISTANCE);
 const _: () = assert!(GRAVITY > 0.0 && FALL_RESET_DEPTH > 0.0);
 
 /// The collision world behind the offline Play scene, plus where the player
@@ -566,6 +588,10 @@ pub struct Client {
     drag_from: Option<(f32, f32)>,
     /// Downward speed gravity has built up; zero while standing on a slab.
     fall_speed: f32,
+    /// Upward speed the current jump has left; zero when not rising.
+    rise_speed: f32,
+    /// Whether Space is held, so only a fresh press starts a jump.
+    jump_held: bool,
 }
 
 impl Client {
@@ -583,6 +609,8 @@ impl Client {
             dragging: false,
             drag_from: None,
             fall_speed: 0.0,
+            rise_speed: 0.0,
+            jump_held: false,
         }
     }
 
@@ -620,6 +648,16 @@ impl Client {
             SceneKey::LookRight => self.look.right = pressed,
             SceneKey::LookUp => self.look.up = pressed,
             SceneKey::LookDown => self.look.down = pressed,
+            SceneKey::Jump => {
+                // Only the press edge starts a jump: a held Space cannot hop
+                // again when the walker lands, and a repeated press event is
+                // not a second press.
+                let start = pressed && !self.jump_held;
+                self.jump_held = pressed;
+                if start {
+                    self.jump();
+                }
+            }
         }
         true
     }
@@ -631,6 +669,7 @@ impl Client {
     pub fn clear_held(&mut self) {
         self.motion.clear_held();
         self.look.clear();
+        self.jump_held = false;
     }
 
     /// Whether the left button is held for drag look.
@@ -723,6 +762,15 @@ impl Client {
         self.fall_speed
     }
 
+    /// The upward speed the current jump has left, in world units per second.
+    ///
+    /// [`JUMP_SPEED`] at the instant a jump starts, shrinking by [`GRAVITY`] as
+    /// it rises, and zero once it has peaked, been capped by a slab overhead or
+    /// come back down to a slab.
+    pub fn rise_speed(&self) -> f32 {
+        self.rise_speed
+    }
+
     /// Advances the offline walker by `delta_seconds`, bounded by the motion
     /// model, and reports whether the pose or view changed.
     ///
@@ -757,17 +805,21 @@ impl Client {
         self.motion.view() != view || self.motion.position() != position
     }
 
-    /// Applies one bounded step of gravity, or keeps the walker standing.
+    /// Applies one bounded step of vertical motion: a jump on the way up, or
+    /// gravity on the way down.
     ///
-    /// A supported pose does not fall at all, which is what makes standing on a
-    /// slab exact instead of a slow sink. Otherwise the fall speed accelerates
-    /// by [`GRAVITY`] up to [`MAX_FALL_SPEED`] and the box is swept down through
-    /// the collision grid; a blocked sweep lands the feet flush on the face that
-    /// stopped them and drops the speed back to zero. One step can never fall
-    /// further than [`MAX_SWEEP_DISTANCE`], so a stalled frame cannot pass
-    /// through a slab.
+    /// A supported pose that is not jumping does not fall at all, which is what
+    /// makes standing on a slab exact instead of a slow sink. Otherwise the fall
+    /// speed accelerates by [`GRAVITY`] up to [`MAX_FALL_SPEED`] and the box is
+    /// swept down through the collision grid; a blocked sweep lands the feet
+    /// flush on the face that stopped them and drops the speed back to zero. A
+    /// rise is the same shape upwards: see [`Self::rise`]. Neither direction
+    /// moves further than [`MAX_SWEEP_DISTANCE`] in one step, so a stalled frame
+    /// cannot pass through a slab either way.
     fn settle(&mut self, delta: f32) {
-        if !self.world.grounded_at(self.motion.position()) {
+        if self.rise_speed() > 0.0 {
+            self.rise(delta);
+        } else if !self.world.grounded_at(self.motion.position()) {
             self.fall_speed = (self.fall_speed + GRAVITY * delta).min(MAX_FALL_SPEED);
             debug_assert!((0.0..=MAX_FALL_SPEED).contains(&self.fall_speed()));
             let distance = -self.fall_speed * delta;
@@ -787,6 +839,51 @@ impl Client {
         self.reset_if_below_the_world();
     }
 
+    /// Applies one bounded step of a jump's rise, or ends the rise.
+    ///
+    /// The rise speed is spent against [`GRAVITY`], and the distance uses the
+    /// step's average speed, so a frame at the delta bound loses the same height
+    /// as several short ones instead of swallowing the whole hop. The feet are
+    /// swept up through the collision grid in one bounded step, and a blocked
+    /// sweep ends the rise with the head flush under the slab that stopped it;
+    /// gravity takes over from the next step.
+    fn rise(&mut self, delta: f32) {
+        let before = self.rise_speed;
+        let after = before - GRAVITY * delta;
+        let distance = (before + after) * 0.5 * delta;
+        self.rise_speed = after.max(0.0);
+        debug_assert!((0.0..=JUMP_SPEED).contains(&self.rise_speed));
+        debug_assert!((0.0..=MAX_SWEEP_DISTANCE).contains(&distance));
+        if distance <= 0.0 {
+            return;
+        }
+        if let Some(outcome) = self.world.sweep_from(self.motion.position(), distance) {
+            debug_assert!(
+                !outcome.clipped,
+                "JUMP_SPEED * MAX_STEP_SECONDS must fit one sweep"
+            );
+            self.motion.set_position(outcome.position);
+            if outcome.head_blocked {
+                self.rise_speed = 0.0;
+            }
+        }
+    }
+
+    /// Starts one jump, from a slab the walker is standing on.
+    ///
+    /// Support is the collision grid, which is built from the drawn slabs, so
+    /// this only ever pushes off a surface the scene shows. A jump in the air,
+    /// in the middle of the same hop, or without support does nothing. Returns
+    /// whether a jump started.
+    fn jump(&mut self) -> bool {
+        if self.rise_speed() > 0.0 || !self.world.grounded_at(self.motion.position()) {
+            return false;
+        }
+        self.rise_speed = JUMP_SPEED;
+        self.fall_speed = 0.0;
+        true
+    }
+
     /// Puts the walker back at the spawn pose when it has fallen out of the
     /// fixture.
     ///
@@ -795,8 +892,8 @@ impl Client {
     /// of catching the player on an invisible floor, the fall is allowed to
     /// continue to [`PlayWorld::fall_reset_y`] and the pose is then reset to the
     /// spawn. This is a reset, not collision: the position jumps to the spawn,
-    /// the spawn view angles return, and the fall speed goes to zero. Held keys
-    /// stay held, because they are input, not world state.
+    /// the spawn view angles return, and both vertical speeds go to zero. Held
+    /// keys stay held, because they are input, not world state.
     fn reset_if_below_the_world(&mut self) {
         if self.motion.position().y >= self.world.fall_reset_y() {
             return;
@@ -808,6 +905,7 @@ impl Client {
                 .set_view(spawn.view().yaw(), spawn.view().pitch())
         );
         self.fall_speed = 0.0;
+        self.rise_speed = 0.0;
     }
 
     pub fn view(&self) -> View {
@@ -1143,8 +1241,9 @@ fn route(event_loop: &ActiveEventLoop, state: &mut WindowState, event: InputEven
             View::Scene => {
                 println!(
                     "scene: local synthetic scene; W/A/S/D walk against the scene's own \
-                     slabs, arrow keys look, and a walk off the edge falls and lands on \
-                     the slab below when there is one. Escape returns to the menu. "
+                     slabs, arrow keys look, Space jumps from a slab you stand on, and a \
+                     walk off the edge falls and lands on the slab below when there is \
+                     one. Escape returns to the menu. "
                 );
                 state.update_scene_camera();
             }
@@ -1389,12 +1488,33 @@ fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Slab;
     use lithicraft::ui::{Button, Target};
 
     /// The collision world of the default smoke scene, which is what `--menu`
     /// plays.
     fn world() -> PlayWorld {
         PlayWorld::from_scene(&WorldScene::default_smoke()).expect("the smoke scene is playable")
+    }
+
+    /// The smoke scene plus one slab floating two units above part of the lowest
+    /// slab: the ceiling a jump bumps into.
+    fn ceiling_world() -> PlayWorld {
+        let mut scene = WorldScene::default_smoke();
+        scene.slabs.push(Slab {
+            min_xz: [8.0, 8.0],
+            max_xz: [12.0, 12.0],
+            bottom_y: 2.0,
+            top_y: 3.0,
+            top_color: [0.5, 0.5, 0.55, 1.0],
+        });
+        PlayWorld::from_scene(&scene).expect("the ceiling scene is playable")
+    }
+
+    /// The height an open-air hop reaches: the rise speed spent against the
+    /// fixture's gravity.
+    fn jump_apex() -> f32 {
+        JUMP_SPEED * JUMP_SPEED / (2.0 * GRAVITY)
     }
 
     fn client() -> Client {
@@ -2121,10 +2241,7 @@ mod tests {
     }
 
     #[test]
-    fn there_is_no_jump_key_yet_and_walking_stays_on_the_slab() {
-        // Space is a menu key; the scene does not map it at all yet.
-        assert_eq!(scene_key(&Key::Named(NamedKey::Space)), None);
-
+    fn walking_the_lowest_slab_neither_sinks_nor_lifts_the_feet() {
         let mut client = entering_scene();
         let start = client.motion().position();
         assert!(client.scene_key(SceneKey::Forward, true));
@@ -2136,7 +2253,234 @@ mod tests {
                 "walking the lowest slab neither sinks nor lifts the feet"
             );
             assert_eq!(client.fall_speed(), 0.0);
+            assert_eq!(client.rise_speed(), 0.0);
         }
+    }
+
+    #[test]
+    fn space_starts_one_bounded_jump_from_slab_support() {
+        assert_eq!(
+            scene_key(&Key::Named(NamedKey::Space)),
+            Some(SceneKey::Jump),
+            "Space is the scene's jump key"
+        );
+        assert!(jump_apex() > 0.0 && jump_apex() < MAX_SWEEP_DISTANCE);
+
+        let mut client = entering_scene();
+        let start = client.motion().position();
+        let view = client.motion().view();
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert_eq!(client.rise_speed(), JUMP_SPEED);
+        assert_eq!(client.fall_speed(), 0.0);
+        assert!(client.scene_key(SceneKey::Jump, false));
+
+        let mut highest = start.y;
+        let mut rose = false;
+        let mut steps = 0;
+        loop {
+            client.advance(1.0 / 60.0);
+            steps += 1;
+            assert!(
+                steps < 240,
+                "the hop never landed: {:?}",
+                client.motion().position()
+            );
+            let feet = client.motion().position();
+            highest = highest.max(feet.y);
+            assert!(
+                feet.y >= start.y - 1.0e-4,
+                "step {steps}: a hop cannot sink through the slab it left: {feet:?}"
+            );
+            assert!(
+                feet.y - start.y <= jump_apex() + 1.0e-3,
+                "step {steps}: a hop cannot rise past its own speed and gravity: {feet:?}"
+            );
+            assert_eq!(feet.x, start.x);
+            assert_eq!(feet.z, start.z);
+            if feet.y > start.y + 1.0e-3 {
+                rose = true;
+            }
+            if rose && client.world.grounded_at(feet) {
+                break;
+            }
+        }
+
+        let landed = client.motion().position();
+        assert!(rose, "pressing Space has to lift the walker");
+        assert!(
+            highest - start.y >= jump_apex() - 1.0e-2,
+            "the hop should reach its apex, got {highest}"
+        );
+        assert!(
+            (landed.y - start.y).abs() <= 1.0e-4,
+            "gravity lands the feet back on the slab: {landed:?}"
+        );
+        assert!(client.world.grounded_at(landed));
+        assert_eq!(client.rise_speed(), 0.0);
+        assert_eq!(client.fall_speed(), 0.0);
+        assert_eq!(
+            client.motion().view(),
+            view,
+            "a jump does not turn the view"
+        );
+    }
+
+    #[test]
+    fn a_jump_needs_slab_support_and_a_fresh_press() {
+        // Walk off the tallest slab, exactly as the fall test does.
+        let mut client = entering_scene();
+        assert!(client.motion.set_position(Vec3::new(24.0, 4.0, 17.0)));
+        assert!(client.motion.set_view(0.0, 0.0));
+        assert!(client.scene_key(SceneKey::Forward, true));
+        assert!(client.advance(MAX_STEP_SECONDS));
+        assert!(client.advance(MAX_STEP_SECONDS));
+        client.scene_key(SceneKey::Forward, false);
+        assert!(client.motion().position().y < 4.0, "the walk is falling");
+        assert!(client.fall_speed() > 0.0);
+
+        // Space in the air starts nothing and does not interrupt the fall.
+        let falling_from = client.motion().position();
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert_eq!(client.rise_speed(), 0.0, "there is no air jump");
+        client.scene_key(SceneKey::Jump, false);
+        assert!(client.advance(MAX_STEP_SECONDS));
+        assert!(
+            client.motion().position().y < falling_from.y,
+            "the fall carries on past an airborne press"
+        );
+        assert_eq!(client.rise_speed(), 0.0);
+
+        // Releasing and pressing again while still rising is not a second hop.
+        let mut client = entering_scene();
+        assert!(client.scene_key(SceneKey::Jump, true));
+        client.advance(1.0 / 60.0);
+        let rising = client.rise_speed();
+        assert!(rising > 0.0 && rising < JUMP_SPEED);
+        assert!(client.scene_key(SceneKey::Jump, false));
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert_eq!(client.rise_speed(), rising, "no jump starts mid-hop");
+    }
+
+    #[test]
+    fn holding_space_does_not_start_a_second_jump() {
+        let mut client = entering_scene();
+        let start = client.motion().position();
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert_eq!(client.rise_speed(), JUMP_SPEED);
+        let mut started = 1;
+
+        // The key stays down, so the window keeps delivering presses for it.
+        // Only the first one may start a hop, and none may start one on landing.
+        let mut rose = false;
+        let mut steps = 0;
+        loop {
+            client.advance(1.0 / 60.0);
+            steps += 1;
+            assert!(steps < 240, "the held jump never settled");
+            let feet = client.motion().position();
+            if feet.y > start.y + 1.0e-3 {
+                rose = true;
+            }
+            let before = client.rise_speed();
+            assert!(client.scene_key(SceneKey::Jump, true));
+            if client.rise_speed() == JUMP_SPEED {
+                started += 1;
+            }
+            assert_eq!(
+                client.rise_speed(),
+                before,
+                "a repeat of a held press is not a new jump"
+            );
+            if rose && client.world.grounded_at(feet) {
+                break;
+            }
+        }
+        assert_eq!(started, 1, "only the first press starts a hop");
+        assert!(rose);
+        let landed = client.motion().position();
+        assert!((landed.y - start.y).abs() <= 1.0e-4);
+
+        // Still held, and standing: the walker stays put.
+        for _ in 0..12 {
+            assert!(client.scene_key(SceneKey::Jump, true));
+            client.advance(1.0 / 60.0);
+            assert_eq!(client.motion().position(), landed);
+            assert_eq!(client.rise_speed(), 0.0);
+        }
+
+        // A release and a fresh press do start one more hop.
+        assert!(client.scene_key(SceneKey::Jump, false));
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert_eq!(client.rise_speed(), JUMP_SPEED);
+    }
+
+    #[test]
+    fn a_slab_overhead_caps_the_jump_and_gravity_brings_it_back() {
+        let mut client = Client::new(
+            Size {
+                width: 960.0,
+                height: 540.0,
+            },
+            ceiling_world(),
+        );
+        assert_eq!(press(&mut client, UiKey::Enter), None);
+        assert_eq!(client.view(), View::Scene);
+
+        // Stand on the lowest slab, directly under the floating one.
+        let feet = Vec3::new(10.0, 0.0, 10.0);
+        assert!(client.motion.set_position(feet));
+        assert!(client.world.fits_at(feet));
+        assert!(client.world.grounded_at(feet));
+
+        // The ceiling's underside is two units up and the box is 1.8 tall, so a
+        // capped hop can rise 0.2 where an open one reaches the apex above.
+        let clearance = 2.0 - DEFAULT_HEIGHT;
+        assert!(
+            clearance < jump_apex(),
+            "the test only proves a cap if an open hop would have gone higher"
+        );
+
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert!(client.scene_key(SceneKey::Jump, false));
+        let mut highest = feet.y;
+        let mut bumped = false;
+        let mut steps = 0;
+        loop {
+            client.advance(1.0 / 60.0);
+            steps += 1;
+            assert!(
+                steps < 240,
+                "the capped hop never ended: {:?}",
+                client.motion().position()
+            );
+            let at = client.motion().position();
+            highest = highest.max(at.y);
+            assert!(
+                at.y <= clearance + 1.0e-4,
+                "the head must stop under the slab overhead: {at:?}"
+            );
+            if client.rise_speed() == 0.0 && at.y > feet.y + 1.0e-3 && !client.world.grounded_at(at)
+            {
+                bumped = true;
+            }
+            if at.y <= feet.y + 1.0e-4 && client.world.grounded_at(at) && highest > feet.y + 0.1 {
+                break;
+            }
+        }
+
+        assert!(bumped, "the rise has to end in the air under the slab");
+        assert!(
+            highest - feet.y >= clearance - 1.0e-3,
+            "the hop should reach the slab overhead, got {highest}"
+        );
+        let landed = client.motion().position();
+        assert!(
+            (landed.y - feet.y).abs() <= 1.0e-4,
+            "gravity brings the walker back to the slab: {landed:?}"
+        );
+        assert!(client.world.grounded_at(landed));
+        assert_eq!(client.rise_speed(), 0.0);
+        assert_eq!(client.fall_speed(), 0.0);
     }
 
     #[test]
@@ -2375,7 +2719,8 @@ mod tests {
         assert_eq!(client.motion().position(), pose);
     }
 
-    /// Offscreen Metal evidence that walking changes the rendered fixture.
+    /// Offscreen Metal evidence that walking and jumping change the rendered
+    /// fixture.
     ///
     /// Ignored by default because it needs a GPU adapter. It drives the same
     /// [`Client`] and camera the window uses; it is evidence that the pose
@@ -2426,6 +2771,50 @@ mod tests {
             .count();
         println!("metal: {changed} pixels changed after {walked} units of walking");
         assert!(changed > 10_000, "walking should move the fixture image");
+
+        // A jump lifts the eye and comes back down onto the same slab height,
+        // and the lifted frame is its own image.
+        let feet = client.motion().position();
+        let eye = client.camera().eye;
+        assert!(client.scene_key(SceneKey::Jump, true));
+        assert!(client.scene_key(SceneKey::Jump, false));
+        assert!(client.advance(MAX_STEP_SECONDS));
+        assert!(
+            client.camera().eye.y > eye.y,
+            "the jump should lift the eye: {eye:?} -> {:?}",
+            client.camera().eye
+        );
+        renderer.set_view_proj(&gpu.queue, client.camera().view_proj(aspect));
+        let jumped = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+        let hop_changed = after
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(jumped.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("metal: {hop_changed} pixels changed after the jump");
+        assert!(
+            hop_changed > 1_000,
+            "the jump should move the fixture image"
+        );
+
+        for _ in 0..8 {
+            if client.world.grounded_at(client.motion().position()) {
+                break;
+            }
+            assert!(client.advance(MAX_STEP_SECONDS));
+        }
+        let landed = client.motion().position();
+        assert!(
+            client.world.grounded_at(landed),
+            "the jump lands back on the slab: {landed:?}"
+        );
+        assert!(
+            (landed.y - feet.y).abs() <= 1.0e-4,
+            "the hop returns to the same slab height: {landed:?}"
+        );
         Ok(())
     }
 
