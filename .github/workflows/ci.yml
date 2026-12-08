@@ -1,0 +1,170 @@
+# Lithicraft offline CI: format, lint and test the client and its standalone
+# tools on an Apple Silicon macOS runner.
+#
+# What this workflow is, exactly:
+#  * Locked dependency graphs only. Every cargo command that resolves the
+#    graph passes `--locked`, so it fails instead of silently re-resolving.
+#    The client and each tool crate is its own workspace with its own
+#    committed Cargo.lock: root, tools/lithicraft-mcp,
+#    tools/lithicraft-mcp-acceptance, tools/nethernet-loopback.
+#  * CPU-side checks only. GitHub documents `macos-15` as a 3-core arm64 (M1)
+#    hosted image but promises no Metal-capable GPU to hosted VMs, so this
+#    workflow never assumes a wgpu adapter and never runs a GPU-requiring
+#    test. The client's render tests self-skip when no adapter exists; the
+#    standalone MCP crate's rendering tests do not, so all five are filtered
+#    out by name below (and a guard step fails if that filter goes stale).
+#    Real Metal evidence (offscreen renders, MCP frame digests and the
+#    two-controller acceptance run) comes from local Apple M4 runs recorded in
+#    project memory, not from this workflow. A green hosted run therefore says
+#    nothing about Metal rendering, stock Bedrock interoperability, networking
+#    or identity.
+#  * No secrets, no tokens. `permissions: contents: read` only, and checkout
+#    keeps no credentials. No live BDS, no auth, no network service: the tests
+#    run against in-process fixtures, fake test doubles and temporary
+#    directories.
+#  * Unprivileged triggers only: `push` to main, `pull_request` (never
+#    `pull_request_target`) and manual dispatch. Forked PRs get no secrets
+#    because none are configured.
+#  * Actions are pinned to immutable commit SHAs, with the release named in a
+#    comment. Only `actions/checkout` is used; the Rust toolchain is installed
+#    with rustup directly.
+#  * The compiler is pinned (RUSTUP_TOOLCHAIN) so rustfmt and clippy behave the
+#    same way they did in the local validation noted below. `rust-version`
+#    = "1.88" in the manifests is the minimum supported floor, not the pinned
+#    CI build.
+#
+# Status: these commands were validated locally on macOS arm64 (Apple M4,
+# rustc 1.99.1, offline cargo cache) before this file was committed. No hosted
+# run has been observed yet; the first GitHub run is the actual proof.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.99.1"
+
+jobs:
+  client:
+    name: client (fmt, clippy, tests)
+    runs-on: macos-15 # hosted arm64 image (3-core M1); see header notes
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+            --component rustfmt --component clippy
+          rustc --version --verbose
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy (all targets, warnings denied)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        # Unit + integration + doc tests. GPU-backed render tests self-skip
+        # when no wgpu adapter is present; the one test that needs a real Metal
+        # device (menu_window::tests::metal_walking_changes_the_rendered_fixture)
+        # is `#[ignore]`d in the source and stays excluded.
+        run: cargo test --locked
+
+  tools:
+    name: ${{ matrix.crate }} (fmt, clippy, tests)
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        crate:
+          - lithicraft-mcp
+          - lithicraft-mcp-acceptance
+          - nethernet-loopback
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update \
+            --component rustfmt --component clippy
+          rustc --version --verbose
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --manifest-path tools/${{ matrix.crate }}/Cargo.toml --check
+
+      - name: Clippy (all targets, warnings denied)
+        run: |
+          cargo clippy --locked --manifest-path tools/${{ matrix.crate }}/Cargo.toml \
+            --all-targets -- -D warnings
+
+      - name: GPU test filter is still accurate
+        if: matrix.crate == 'lithicraft-mcp'
+        # The skip list below hard-codes test names. If a rendering test is
+        # renamed or removed, fail here instead of quietly running it on a
+        # runner that has no Metal device.
+        run: |
+          set -euo pipefail
+          for spec in \
+            "src/render_slice.rs:renders_both_scenes_on_metal" \
+            "src/session.rs:every_slab_renders_at_the_minimum_frame_size" \
+            "tests/stdio_mcp.rs:real_handshake_lists_and_renders_both_synthetic_scenes" \
+            "tests/stdio_mcp.rs:default_output_is_a_fresh_owner_only_directory_per_launch" \
+            "tests/stdio_mcp.rs:two_independent_hosts_keep_separate_sessions_and_survive_a_kill"
+          do
+            file="${spec%%:*}"
+            name="${spec#*:}"
+            if ! grep -q "fn ${name}(" "tools/lithicraft-mcp/${file}"; then
+              echo "::error::${name} is gone from tools/lithicraft-mcp/${file}; update the GPU test filter in .github/workflows/ci.yml"
+              exit 1
+            fi
+          done
+
+      - name: Tests (CPU-only crates)
+        if: matrix.crate != 'lithicraft-mcp'
+        # lithicraft-mcp-acceptance drives recorded fake MCP servers
+        # (`adapter: acceptance-test-double`) and nethernet-loopback's tests
+        # are pure fixture/settings code; neither needs a GPU, a network peer
+        # or credentials. The acceptance *binary* is not run here: it spawns
+        # two real MCP servers that render on Metal.
+        run: cargo test --locked --manifest-path tools/${{ matrix.crate }}/Cargo.toml
+
+      - name: Tests (MCP smoke, GPU-rendering tests filtered out)
+        if: matrix.crate == 'lithicraft-mcp'
+        # Everything except the five tests that unconditionally require a
+        # Metal device: two unit tests that call the renderer
+        # (render_slice::renders_both_scenes_on_metal and
+        # session::every_slab_renders_at_the_minimum_frame_size) and the three
+        # stdio end-to-end tests, which drive real renders. Their evidence is
+        # the local Metal run recorded in memory/mcp-smoke.md.
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path tools/lithicraft-mcp/Cargo.toml -- \
+            --skip renders_both_scenes_on_metal \
+            --skip every_slab_renders_at_the_minimum_frame_size \
+            --skip real_handshake_lists_and_renders_both_synthetic_scenes \
+            --skip default_output_is_a_fresh_owner_only_directory_per_launch \
+            --skip two_independent_hosts_keep_separate_sessions_and_survive_a_kill
