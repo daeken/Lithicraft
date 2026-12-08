@@ -1,11 +1,12 @@
 //! Lithicraft client library.
 //!
-//! Protocol work lives under [`bedrock`]. At this stage that is only the
-//! transport-agnostic, schema-level payload codec for the two protocol 2225
-//! network-settings packets; see [`bedrock::settings`]. Nothing here opens a
-//! connection, frames a packet, or authenticates.
+//! [`bedrock`] contains protocol codecs and a fixture-only settings driver;
+//! it does not establish live connections or authenticate. [`resource_pack`]
+//! reads local pack metadata without loading pack content. [`ui`] provides
+//! an offline menu model independent of rendering and networking.
 
 #![forbid(unsafe_code)]
 
 pub mod bedrock;
+pub mod resource_pack;
 pub mod ui;
