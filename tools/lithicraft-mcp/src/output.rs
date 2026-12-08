@@ -258,11 +258,10 @@ mod tests {
     static NONCE: AtomicU64 = AtomicU64::new(0);
 
     fn unique_dir(label: &str) -> PathBuf {
-        NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
-            "lithicraft-mcp-output-test-{}-{label}-{}-{:016x}",
+            "lithicraft-mcp-output-test-{}-{label}-{nonce}-{:016x}",
             std::process::id(),
-            NONCE.load(Ordering::Relaxed),
             unix_nanos()
         ))
     }
