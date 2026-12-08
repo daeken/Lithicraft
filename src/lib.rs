@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bedrock;
+pub mod offline_collision;
 pub mod offline_motion;
 pub mod pack_texture;
 pub mod resource_pack;
