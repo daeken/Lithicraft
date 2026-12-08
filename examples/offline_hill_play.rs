@@ -1,4 +1,4 @@
-//! Opt-in playable LXVB hill: walk it, look around, remove one block, undo it.
+//! Opt-in playable LXVB hill: walk it, look around, remove one block, move it.
 //!
 //! This example is the first host of [`crate::offline_hill::OfflineHill`]. It is
 //! deliberately separate from the client binary: `src/main.rs`, the offline
@@ -12,8 +12,9 @@
 //!
 //! # What it reuses, and what it adds
 //!
-//! The hill, its committed revision, the exact undo and the one-outstanding
-//! removal rule all come from [`crate::offline_hill`]. Walking, looking, the
+//! The hill, its committed revision, the exact undo, the one-outstanding
+//! removal rule and the placement of the block it holds all come from
+//! [`crate::offline_hill`]. Walking, looking, the
 //! player box and the collision grid come from `lithicraft::offline_motion`,
 //! `lithicraft::offline_collision` and `lithicraft::offline_grounding`. The
 //! renderer is `src/render.rs`, unchanged: this file only owns the window, the
@@ -30,13 +31,27 @@
 //! | **arrow keys** | look |
 //! | hold **left mouse** and drag | look; the pointer is never captured or hidden |
 //! | **Space** | jump once from the cell you are standing on |
-//! | **R** | remove the block the centre ray enters, within 6 units |
-//! | **U** | undo that removal, if the player box does not overlap the cell |
+//! | **R** | remove the block the centre ray enters, within 6 units, and hold it |
+//! | **P** | place the held block against the face the centre ray enters |
+//! | **U** | undo that removal, if it still holds its block and the player box does not overlap the cell |
 //! | **T** | respawn on the hill's deterministic supported pose |
 //! | **Escape** | quit |
 //!
-//! `R`, `U`, `T` and `Space` act on the press, not on the repeat: holding a key
-//! down does nothing more, and losing focus drops every held key and the drag.
+//! `R`, `P`, `U`, `T` and `Space` act on the press, not on the repeat: holding a
+//! key down does nothing more, and losing focus drops every held key and the
+//! drag.
+//!
+//! # One block, moved by hand
+//!
+//! **R** does not destroy the block it picks, it holds its exact palette index,
+//! and **P** puts it down again: the destination is the empty cell across the
+//! face the centre ray enters, so the highlight shows both what **R** would take
+//! and where **P** would put it. Placing back against the floor the removal
+//! exposed returns the block to the very cell it came from; aiming elsewhere
+//! moves it there and leaves the old cell empty. A placement uses the slot up, so
+//! **U** afterwards refuses: there is no undo stack, and a move is final. There
+//! is no supply of blocks either — the solid count after a move is the one it had
+//! before it.
 //!
 //! # Where you start
 //!
@@ -69,8 +84,10 @@
 //!
 //! # What this is not
 //!
-//! No placement, no block registry, no undo stack, no saved world and no
-//! persistence: at most one removal exists at a time and quitting discards it.
+//! No block registry, no free placement, no undo of a placement, no undo stack,
+//! no saved world and no persistence: the only block that can be placed is the
+//! one a removal holds, in the one cell across a picked face, at most one removal
+//! exists at a time, and quitting discards it.
 //! No networking, no stock game assets and no compatibility claim — `LXVB`, the
 //! reach, the player box, gravity and the jump are this project's prototype
 //! numbers, not Bedrock behaviour.
@@ -124,7 +141,7 @@ use lithicraft::offline_motion::{
 };
 
 use crate::mesh::{FaceDir, Mesh, VoxelFace};
-use crate::offline_hill::{EditError, OfflineHill, REACH, Removal, Restore};
+use crate::offline_hill::{EditError, OfflineHill, Placement, REACH, Removal, Restore};
 use crate::render::{Camera, Gpu, Renderer};
 use crate::voxel_fixture::{Cell, FixturePair};
 
@@ -196,13 +213,14 @@ pub enum Action {
     LookDown,
     Jump,
     Remove,
+    Place,
     Undo,
     Respawn,
 }
 
 impl Action {
     /// Every action, in a fixed order, so the held-key set is a plain array.
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Forward,
         Self::Back,
         Self::Left,
@@ -213,6 +231,7 @@ impl Action {
         Self::LookDown,
         Self::Jump,
         Self::Remove,
+        Self::Place,
         Self::Undo,
         Self::Respawn,
     ];
@@ -230,8 +249,9 @@ impl Action {
             Self::LookDown => 7,
             Self::Jump => 8,
             Self::Remove => 9,
-            Self::Undo => 10,
-            Self::Respawn => 11,
+            Self::Place => 10,
+            Self::Undo => 11,
+            Self::Respawn => 12,
         }
     }
 
@@ -265,6 +285,8 @@ fn action_for(key: &Key) -> Option<Action> {
                 Some(Action::Right)
             } else if text.eq_ignore_ascii_case("r") {
                 Some(Action::Remove)
+            } else if text.eq_ignore_ascii_case("p") {
+                Some(Action::Place)
             } else if text.eq_ignore_ascii_case("u") {
                 Some(Action::Undo)
             } else if text.eq_ignore_ascii_case("t") {
@@ -373,8 +395,10 @@ pub struct MeshKey {
 /// The outcome of the last edit, for the host to print.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EditStatus {
-    /// A cell was emptied.
+    /// A cell was emptied and its block is held.
     Removed { cell: Cell, index: u8 },
+    /// The held block was placed in `cell`, leaving `from` empty.
+    Placed { cell: Cell, index: u8, from: Cell },
     /// The outstanding removal was undone.
     Restored { cell: Cell, index: u8 },
     /// An edit or pick was refused; nothing changed.
@@ -388,8 +412,13 @@ impl EditStatus {
     pub fn describe(self, solid_count: usize) -> String {
         match self {
             Self::Removed { cell, index } => format!(
-                "removed {:?} (palette index {index}); {solid_count} solid cells left, press U to undo",
+                "removed {:?} (palette index {index}); {solid_count} solid cells left, press U to undo \
+                 or P to put it down again",
                 cell
+            ),
+            Self::Placed { cell, index, from } => format!(
+                "placed palette index {index} at {cell:?}, leaving {from:?} empty; {solid_count} \
+                 solid cells, the held block is used up"
             ),
             Self::Restored { cell, index } => format!(
                 "restored {:?} exactly (palette index {index}); {solid_count} solid cells",
@@ -541,8 +570,8 @@ impl Play {
     /// One key transition.
     ///
     /// A held key that is pressed again — which is what an operating system's
-    /// key repeat looks like — is not a new press, so `R`, `U`, `T` and `Space`
-    /// act once per physical press. Movement and looking are held states and
+    /// key repeat looks like — is not a new press, so `R`, `P`, `U`, `T` and
+    /// `Space` act once per physical press. Movement and looking are held states and
     /// keep working until released.
     pub fn on_key(&mut self, action: Action, pressed: bool) {
         let slot = &mut self.held[action.index()];
@@ -564,6 +593,9 @@ impl Play {
             }
             Action::Remove => {
                 let _ = self.remove();
+            }
+            Action::Place => {
+                let _ = self.place_block();
             }
             Action::Undo => {
                 let _ = self.undo();
@@ -627,7 +659,34 @@ impl Play {
         result
     }
 
+    /// Places the block the outstanding removal holds against the face the
+    /// centre ray enters, using up the held slot.
+    ///
+    /// This is the other half of **R**: the same eye, the same direction and the
+    /// same [`REACH`], so the block always lands in the empty cell across the
+    /// face the highlight shows. A placement is final — **U** only cancels a
+    /// removal that still holds its block — and every refusal changes nothing.
+    pub fn place_block(&mut self) -> Result<Placement, EditError> {
+        let feet = self.feet();
+        let result = self
+            .hill
+            .place_from(self.eye(), self.motion.forward(), feet);
+        if result.is_ok() {
+            self.revision += 1;
+        }
+        self.record(result.map(|placement| EditStatus::Placed {
+            cell: placement.cell,
+            index: placement.index,
+            from: placement.from,
+        }));
+        result
+    }
+
     /// Undoes the outstanding removal, if the player box is clear of the cell.
+    ///
+    /// Only a removal that still holds its block can be undone: once **P** has
+    /// placed it there is nothing pending, so this refuses with
+    /// [`EditError::NothingPending`] and the moved block stays where it is.
     pub fn undo(&mut self) -> Result<Restore, EditError> {
         let feet = self.feet();
         let result = self.hill.restore(feet);
@@ -1511,7 +1570,8 @@ impl ApplicationHandler for App {
                     state.gpu.adapter_info.backend
                 );
                 println!(
-                    "hill: standing at {:?} beside the marker {:?}; R removes, U undoes, T respawns",
+                    "hill: standing at {:?} beside the marker {:?}; R removes, P places, U undoes, T \
+                     respawns",
                     self.play.feet(),
                     self.play.marker()
                 );
@@ -1645,6 +1705,7 @@ fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voxel_fixture::AIR;
 
     /// The bundled hill as a session, or a failure with the reason.
     fn play() -> Play {
@@ -1945,6 +2006,202 @@ mod tests {
         );
         assert_eq!(play.hill().solid_count(), 948);
         assert!(play.hill().grid().is_solid(marker));
+    }
+
+    #[test]
+    fn the_place_key_moves_the_held_block_to_the_aimed_face() {
+        let mut play = play();
+        let marker = play.marker();
+        let target = [marker[0] + 1, marker[1], marker[2]];
+
+        // Nothing is held yet: P refuses and says why.
+        play.on_key(Action::Place, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::NothingPending))
+        );
+        play.on_key(Action::Place, false);
+        assert_eq!(play.hill().solid_count(), 948);
+
+        // R holds the marker's exact palette index.
+        play.on_key(Action::Remove, true);
+        play.on_key(Action::Remove, false);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Removed {
+                cell: marker,
+                index: 4,
+            })
+        );
+        assert_eq!(play.hill().solid_count(), 947);
+
+        // The start aim looks into the cell the removal emptied, so the entered
+        // face is that cell's own floor: P puts the block back where it came from.
+        play.on_key(Action::Place, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Placed {
+                cell: marker,
+                index: 4,
+                from: marker,
+            })
+        );
+        assert_eq!(play.hill().solid_count(), 948);
+        assert_eq!(play.hill().index(marker), Some(4));
+        assert!(play.hill().pending().is_none());
+
+        // Remove it again, then aim at the top face of the platform cell one step
+        // east: P puts the held block in the empty cell above it instead.
+        play.on_key(Action::Place, false);
+        play.on_key(Action::Remove, true);
+        play.on_key(Action::Remove, false);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Removed {
+                cell: marker,
+                index: 4,
+            })
+        );
+        let aim = Vec3::new(
+            target[0] as f32 + 0.5,
+            marker[1] as f32,
+            target[2] as f32 + 0.5,
+        );
+        let view = look_towards(play.eye(), aim).expect("the aim is not degenerate");
+        assert!(play.set_view(view.yaw(), view.pitch()));
+        play.on_key(Action::Place, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Placed {
+                cell: target,
+                index: 4,
+                from: marker,
+            })
+        );
+        assert_eq!(play.hill().solid_count(), 948);
+        assert_eq!(play.hill().index(target), Some(4));
+        assert_eq!(
+            play.hill().index(marker),
+            Some(AIR),
+            "the old cell stays empty"
+        );
+        assert!(
+            play.hill().pending().is_none(),
+            "the placement uses the held block up"
+        );
+
+        // A placement is final: a repeat is not a new press, and neither a fresh
+        // press nor the undo puts the block back — there is no undo stack.
+        play.on_key(Action::Place, true);
+        assert!(play.take_status().is_none(), "a repeat records no outcome");
+        play.on_key(Action::Place, false);
+        play.on_key(Action::Place, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::NothingPending))
+        );
+        play.on_key(Action::Place, false);
+        play.on_key(Action::Undo, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::NothingPending))
+        );
+        assert_eq!(play.hill().solid_count(), 948);
+        assert_eq!(play.hill().index(marker), Some(AIR));
+        assert_eq!(play.hill().index(target), Some(4));
+
+        // The renderer follows the committed revision: the terrain holds the moved
+        // block and the draw mesh is that terrain plus one highlighted face.
+        let terrain = play.terrain_mesh();
+        let draw = play.draw_mesh();
+        assert_eq!(draw.vertices.len(), terrain.vertices.len() + 4);
+        assert_eq!(
+            draw.vertices[..terrain.vertices.len()],
+            terrain.vertices[..]
+        );
+        assert_eq!(draw.indices[..terrain.indices.len()], terrain.indices[..]);
+
+        // The same presses replay to the same pose, count and geometry.
+        // `self::play()` because the local session above shadows the helper.
+        fn moved() -> Play {
+            let mut play = self::play();
+            play.on_key(Action::Remove, true);
+            play.on_key(Action::Remove, false);
+            let marker = play.marker();
+            let aim = Vec3::new(
+                marker[0] as f32 + 1.5,
+                marker[1] as f32,
+                marker[2] as f32 + 0.5,
+            );
+            let view = look_towards(play.eye(), aim).expect("the aim is not degenerate");
+            assert!(play.set_view(view.yaw(), view.pitch()));
+            play.on_key(Action::Place, true);
+            play
+        }
+        let first = moved();
+        let second = moved();
+        assert_eq!(first.feet(), second.feet());
+        assert_eq!(first.view(), second.view());
+        assert_eq!(first.hill().solid_count(), second.hill().solid_count());
+        assert_eq!(first.hill().index(target), second.hill().index(target));
+        assert_eq!(
+            first.terrain_mesh().vertices,
+            second.terrain_mesh().vertices
+        );
+        assert_eq!(first.terrain_mesh().indices, second.terrain_mesh().indices);
+    }
+
+    #[test]
+    fn a_place_needs_a_held_block_and_a_cell_the_player_is_not_in() {
+        let mut play = play();
+        let marker = play.marker();
+        play.on_key(Action::Remove, true);
+        play.on_key(Action::Remove, false);
+        assert_eq!(play.hill().solid_count(), 947);
+
+        // Looking at the sky picks nothing to place against.
+        assert!(play.set_view(0.0, 1.4));
+        play.on_key(Action::Place, true);
+        play.on_key(Action::Place, false);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::Miss))
+        );
+
+        // Straight down is the cell under your own feet: the block would be inside
+        // the player box, so nothing is written and the block stays held.
+        assert!(play.set_view(0.0, -1.5));
+        play.on_key(Action::Place, true);
+        play.on_key(Action::Place, false);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::PlayerOverlap))
+        );
+        assert_eq!(play.hill().solid_count(), 947);
+        assert_eq!(
+            play.hill().pending().map(|pending| pending.cell),
+            Some(marker),
+            "the refused placements changed nothing"
+        );
+
+        // One cell further out the very same press lands, and the marker cell is
+        // left empty.
+        let ahead = Vec3::new(play.feet().x, marker[1] as f32, play.feet().z - 1.0);
+        let view = look_towards(play.eye(), ahead).expect("the aim is not degenerate");
+        assert!(play.set_view(view.yaw(), view.pitch()));
+        let placed = [marker[0] - 1, marker[1], marker[2] - 1];
+        play.on_key(Action::Place, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Placed {
+                cell: placed,
+                index: 4,
+                from: marker,
+            })
+        );
+        assert_eq!(play.hill().index(placed), Some(4));
+        assert_eq!(play.hill().index(marker), Some(AIR));
+        assert_eq!(play.hill().solid_count(), 948);
     }
 
     #[test]
@@ -2464,6 +2721,124 @@ mod tests {
         Ok(())
     }
 
+    /// Offscreen GPU evidence that a held block can be moved to another cell.
+    ///
+    /// Ignored by default because it needs an adapter. All three frames use one
+    /// fixed framing camera over the pristine bounds, so each frame differs from
+    /// the one before only at the cell that changed: the base frame is the bare
+    /// terrain, the removal empties the marker cell, and the placement puts the
+    /// held block down two cells west. Every changed pixel of the placement has
+    /// to lie inside the new cell's projected box, none may lie inside the old
+    /// cell's, and the solid count has to be the pristine one again.
+    #[test]
+    #[ignore = "needs a GPU; run explicitly with --ignored"]
+    fn metal_a_moved_block_changes_only_the_new_cell() -> Result<()> {
+        let instance = render::create_instance();
+        let Ok(gpu) = pollster::block_on(Gpu::init(&instance, None)) else {
+            assert!(
+                !gpu_required(),
+                "LITHICRAFT_REQUIRE_GPU=1 but no wgpu adapter for the {} backend",
+                render::primary_backend_name()
+            );
+            eprintln!(
+                "skipping: no wgpu adapter available for the {} backend",
+                render::primary_backend_name()
+            );
+            return Ok(());
+        };
+        println!(
+            "adapter: {} ({:?}, {:?})",
+            gpu.adapter_info.name, gpu.adapter_info.backend, gpu.adapter_info.device_type
+        );
+
+        let mut play = play();
+        let marker = play.marker();
+        let (width, height) = (960u32, 540u32);
+        let aspect = width as f32 / height as f32;
+        // One camera for every frame, taken from the pristine bounds so a
+        // changed revision cannot move it.
+        let camera = voxel_fixture::framing_camera(play.hill().bounds(), aspect);
+        let view_proj = camera.view_proj(aspect);
+        let mut renderer =
+            Renderer::new(&gpu, render::COLOR_FORMAT, play.terrain_mesh(), view_proj);
+
+        let base = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        let removal = play.remove().context("removing the marker")?;
+        renderer.set_mesh(&gpu, play.terrain_mesh());
+        let removed = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        // Aim at the top face of a terrace cell three steps west of the player:
+        // solid at y=4, entered from the air at y=5, so the held block lands in
+        // the empty cell above it. That cell is exposed on three sides and its
+        // screen box is clear of the emptied marker's.
+        let aim = Vec3::new(4.5, 4.0, 8.5);
+        let view = look_towards(play.eye(), aim).expect("the aim is not degenerate");
+        assert!(play.set_view(view.yaw(), view.pitch()));
+        let placed = play.place_block().context("placing the held block")?;
+        assert_eq!((placed.cell, placed.from), ([5, 5, 8], marker));
+        renderer.set_mesh(&gpu, play.terrain_mesh());
+        let moved = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        let emptied = pixels_differing(&base, &removed);
+        let added = pixels_differing(&removed, &moved);
+        println!(
+            "metal: removed {:?} (index {}), placed {:?} (index {})",
+            removal.cell, removal.index, placed.cell, placed.index
+        );
+        println!("metal: {emptied} pixel(s) changed on the removal, {added} on the placement");
+
+        let old_box = projected_box(camera, aspect, marker, width, height)
+            .context("the marker cell projects in front of the camera")?;
+        let new_box = projected_box(camera, aspect, placed.cell, width, height)
+            .context("the new cell projects in front of the camera")?;
+        let removed_outside = pixels_outside(&base, &removed, old_box);
+        let emptied_inside = pixels_inside(&base, &removed, old_box);
+        let moved_outside = pixels_outside(&removed, &moved, new_box);
+        let old_still_blank = pixels_inside(&removed, &moved, old_box);
+        println!(
+            "metal: old cell box {old_box:?}, new cell box {new_box:?}; \
+             {removed_outside} changed outside the old box and {emptied_inside} inside it, \
+             {moved_outside} outside the new box, {old_still_blank} inside the old one"
+        );
+        assert!(emptied > 500, "the removal has to change real pixels");
+        assert!(added > 500, "the placement has to change real pixels");
+        assert_eq!(
+            removed_outside, 0,
+            "only the marker may change when it is removed"
+        );
+        assert!(
+            emptied_inside > 0,
+            "the removal is what changes the old cell's pixels"
+        );
+        assert_eq!(
+            moved_outside, 0,
+            "only the new cell may change when the block is placed"
+        );
+        assert_eq!(
+            old_still_blank, 0,
+            "the emptied cell has to stay empty pixels after the move"
+        );
+        assert_eq!(
+            play.hill().solid_count(),
+            948,
+            "a move puts the same block back somewhere else"
+        );
+
+        let dir = Path::new("target/lithicraft-hill-oracle");
+        std::fs::create_dir_all(dir)?;
+        pixels::write_png(&dir.join("move-base.png"), &base)?;
+        pixels::write_png(&dir.join("move-removed.png"), &removed)?;
+        pixels::write_png(&dir.join("move-placed.png"), &moved)?;
+        println!(
+            "metal: base digest {:08x}, removed digest {:08x}, placed digest {:08x}",
+            digest(&base),
+            digest(&removed),
+            digest(&moved)
+        );
+        Ok(())
+    }
+
     /// The pixels two images of the same size differ at.
     fn pixels_differing(a: &render::OffscreenImage, b: &render::OffscreenImage) -> usize {
         assert_eq!((a.width, a.height), (b.width, b.height));
@@ -2495,6 +2870,23 @@ mod tests {
             }
         }
         outside
+    }
+
+    /// The pixels two images differ at that lie inside `box_`.
+    fn pixels_inside(
+        a: &render::OffscreenImage,
+        b: &render::OffscreenImage,
+        box_: (u32, u32, u32, u32),
+    ) -> usize {
+        let mut inside = 0;
+        for y in box_.1..=box_.3 {
+            for x in box_.0..=box_.2 {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    inside += 1;
+                }
+            }
+        }
+        inside
     }
 
     /// The screen-space box one cell covers, in the inclusive pixel range.

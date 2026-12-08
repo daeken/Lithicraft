@@ -8,7 +8,9 @@
 //!   source of truth;
 //! * the collision [`CellGrid`] and the triangle [`Mesh`] derived from those
 //!   indices, committed together as one revision;
-//! * at most **one** outstanding ray-picked removal and its exact undo;
+//! * at most **one** ray-picked removal at a time, which holds that cell's exact
+//!   palette index: **U** puts the block back where it came from and **P**
+//!   places it against the face the ray enters, either way with one held block;
 //! * a deterministic, supported **spawn** pose, and the same pose for respawn.
 //!
 //! A later, separate, opt-in example will path-include this file and drive the
@@ -43,8 +45,9 @@
 //! documented X-fastest order, with the one target cell replaced. That is the
 //! same `LXVB` v1 layout the fixture already uses, not a new format, and it
 //! never reads or writes a fixture file. Because the cell bytes come from the
-//! decoded indices, an edit that writes the index already there reproduces the
-//! committed chunk exactly, and the undo of the removal reproduces it too.
+//! decoded indices, every other cell is reproduced exactly: an edit that writes
+//! the index already there reproduces the committed chunk, and the undo of a
+//! removal reproduces it everywhere but the cell it restores.
 //!
 //! # Removal, reach and undo
 //!
@@ -54,13 +57,37 @@
 //!   that misses or reaches past [`REACH`] removes nothing.
 //! * Only one removal may be outstanding: while it is pending, another removal
 //!   is refused with [`EditError::AlreadyPending`]. [`OfflineHill::restore`]
-//!   writes the recorded original index back and requires the result to equal
-//!   the pristine chunk, so the undo is exact rather than merely solid.
+//!   writes the recorded original index back and requires the rest of the chunk
+//!   to be untouched, so the undo is exact rather than merely solid.
 //! * Restoring a block where the player box would overlap it is refused with
 //!   [`EditError::PlayerOverlap`]. The check uses the existing [`fits`] against
 //!   the candidate revision's grid and [`PlayerBox::DEFAULT`], so touching a
 //!   face is allowed and overlapping is not. The refusal changes nothing, which
 //!   is what lets a host move the player clear and retry the same pending undo.
+//!
+//! # Move: pick up, put down
+//!
+//! A removal does not destroy the block, it holds it. [`OfflineHill::place_from`]
+//! casts the same bounded ray and fills the one empty cell across the entered
+//! face of whatever it hits, writing the held palette index and consuming the
+//! slot:
+//!
+//! * **U** only ever cancels a removal that still holds its block. Once a
+//!   placement has committed there is nothing pending, so the undo is
+//!   [`EditError::NothingPending`] and the moved block stays where it was put.
+//! * A placement is refused, with no change to the revision or the held slot,
+//!   when nothing is held ([`EditError::NothingPending`]), when the ray misses
+//!   ([`EditError::Miss`]), when it started inside a solid cell so there is no
+//!   entered face ([`EditError::NoFace`]), when the cell across that face is
+//!   outside the hill ([`EditError::OutsideWorld`]) or not empty
+//!   ([`EditError::Occupied`]), and when the new block would overlap the player
+//!   box ([`EditError::PlayerOverlap`]); touching its face is allowed.
+//! * The destination is always the neighbour of a picked cell, so there is no
+//!   free placement, no supply of blocks and no block registry: a move leaves the
+//!   world's solid count exactly as it was.
+//! * The exactness invariant is per edit, not against the pristine fixture. Every
+//!   staged chunk must differ from the current one at the edited cell only, so an
+//!   undo after an earlier completed move leaves that move alone.
 //!
 //! # Spawn and respawn
 //!
@@ -74,9 +101,10 @@
 //! # Explicitly not implemented
 //!
 //! * No window, input, command line, clock, renderer, persistence or network.
-//! * No block placement, block registry, block shapes, multiple edits, undo
-//!   stack or saved world; at most one removal exists at a time and closing the
-//!   process discards it.
+//! * No block registry, block shapes or free placement: the only block that can
+//!   be placed is the one a removal holds, and only into the empty cell across a
+//!   picked face. No undo stack, no undo of a placement and no saved world; at
+//!   most one removal exists at a time and closing the process discards it.
 //! * No gravity, jumping or movement model: the host drives the existing walk
 //!   and sweep helpers with [`OfflineHill::grid`]. The test module uses them to
 //!   prove the emptied cell stops blocking a walk and a fall passes through it.
@@ -116,7 +144,10 @@ const _: () = assert!(REACH > 0.0 && REACH <= crate::voxel_pick::MAX_RANGE);
 /// an explicit box, so a playable example stays consistent by construction.
 const PLAYER: PlayerBox = PlayerBox::DEFAULT;
 
-/// The one removal that is currently outstanding.
+/// The one removal that is currently outstanding, and the block it holds.
+///
+/// The held index is exactly what a placement writes and what an undo puts
+/// back, so there is one block in flight, never a copy of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingRemoval {
     /// The cell the removal emptied.
@@ -133,6 +164,19 @@ pub struct Removal {
     /// The palette index the cell carried before the removal.
     pub index: u8,
     /// The ray hit that selected the cell.
+    pub hit: Hit,
+}
+
+/// The result of a successful placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    /// The cell that became solid.
+    pub cell: Cell,
+    /// The palette index written: exactly the one the held removal recorded.
+    pub index: u8,
+    /// The cell the held removal emptied, which stays air.
+    pub from: Cell,
+    /// The ray hit whose entered face chose the neighbouring cell.
     pub hit: Hit,
 }
 
@@ -159,9 +203,14 @@ pub enum EditError {
     NothingPending,
     /// No solid cell lies within [`REACH`] along the ray.
     Miss,
+    /// The ray started inside a solid cell, so there is no entered face to place
+    /// against.
+    NoFace,
     /// The hit cell is not a cell of the loaded hill.
     OutsideWorld,
-    /// Undoing the removal would overlap the player box at the supplied feet.
+    /// The cell across the entered face already holds a block.
+    Occupied,
+    /// Filling the cell would overlap the player box at the supplied feet.
     PlayerOverlap,
     /// The committed fixture did not decode to a usable world.
     ///
@@ -183,8 +232,13 @@ impl fmt::Display for EditError {
                 f,
                 "no solid cell within {REACH} fixture units along the ray"
             ),
+            Self::NoFace => f.write_str(
+                "the ray started inside a solid cell, so there is no entered face to place \
+                 against",
+            ),
             Self::OutsideWorld => f.write_str("the ray hit a cell outside the loaded hill"),
-            Self::PlayerOverlap => f.write_str("the player box overlaps the cell to restore"),
+            Self::Occupied => f.write_str("the cell across the entered face is not empty"),
+            Self::PlayerOverlap => f.write_str("the player box overlaps the cell to fill"),
             Self::InvalidFixture => f.write_str("the bundled LXVB fixture did not decode"),
             Self::Staging => f.write_str("the staged LXVB revision could not be derived"),
         }
@@ -198,6 +252,30 @@ impl std::error::Error for EditError {
             _ => None,
         }
     }
+}
+
+/// Whether two decoded chunks share dims, palette and every index but `cell`.
+///
+/// [`OfflineHill::encoded_with`] re-encodes the current indices cell by cell, so
+/// this is the invariant that an edit touched exactly the cell it meant to — and
+/// that an undo of one removal left every other cell, including a block placed
+/// by an earlier move, alone.
+fn same_except(left: &Subchunk, right: &Subchunk, cell: Cell) -> bool {
+    if left.dims() != right.dims() || left.palette() != right.palette() {
+        return false;
+    }
+    let dims = left.dims();
+    for y in 0..dims[1] {
+        for z in 0..dims[2] {
+            for x in 0..dims[0] {
+                let at = [x, y, z];
+                if at != cell && left.index(at) != right.index(at) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// A decoded chunk and the two things derived from it.
@@ -238,17 +316,15 @@ impl Revision {
     }
 }
 
-/// The model of one opt-in playable hill: indices, geometry, one undo, spawn.
+/// The model of one opt-in playable hill: indices, geometry, one held block, spawn.
 pub struct OfflineHill {
     /// The committed header and palette, copied once so a staged chunk can be
     /// encoded from decoded indices without reading the fixture again.
     header: Vec<u8>,
-    /// The pristine decoded fixture. There is at most one outstanding removal
-    /// and no other edit, so a successful undo must reproduce this exactly.
-    original: Subchunk,
     /// The current decoded indices and the grid and mesh derived from them.
     revision: Revision,
-    /// The one outstanding removal, if any.
+    /// The one outstanding removal, if any. It also holds the one block a
+    /// placement can put down.
     pending: Option<PendingRemoval>,
 }
 
@@ -260,17 +336,16 @@ impl OfflineHill {
     /// committed bytes is reported as [`EditError::InvalidFixture`] rather than
     /// falling back to a synthetic scene.
     pub fn load() -> Result<Self, EditError> {
-        let original = Subchunk::decode(HILL_WITH_MARKER).map_err(|_| EditError::InvalidFixture)?;
-        let palette_len = original.palette().len();
+        let decoded = Subchunk::decode(HILL_WITH_MARKER).map_err(|_| EditError::InvalidFixture)?;
+        let palette_len = decoded.palette().len();
         let header_len = HEADER_LEN + palette_len * PALETTE_ENTRY_LEN;
         let header = HILL_WITH_MARKER
             .get(..header_len)
             .ok_or(EditError::InvalidFixture)?
             .to_vec();
-        let revision = Revision::derive(original.clone())?;
+        let revision = Revision::derive(decoded)?;
         Ok(Self {
             header,
-            original,
             revision,
             pending: None,
         })
@@ -348,8 +423,10 @@ impl OfflineHill {
     /// Removes the one cell the bounded ray picks.
     ///
     /// The ray is built and cast here, so the caller supplies only an eye and a
-    /// direction: there is no way to name a cell or place a block. The whole
-    /// staged revision is derived before anything is committed, and this returns
+    /// direction: there is no way to name a cell or choose a destination. The
+    /// removed block is held, not destroyed: [`OfflineHill::place_from`] is what
+    /// puts it down again. The whole staged revision is derived before anything
+    /// is committed, and this returns
     /// [`EditError::AlreadyPending`], [`EditError::Miss`] or a ray error without
     /// changing any state when the request is not a fresh, in-reach, solid hit.
     pub fn remove_from(&mut self, eye: Vec3, direction: Vec3) -> Result<Removal, EditError> {
@@ -369,7 +446,8 @@ impl OfflineHill {
 
         // Stage the whole next revision, then commit it in one assignment.
         let staged = Revision::derive(self.encoded_with(cell, AIR)?)?;
-        if staged.chunk.solid_count() + 1 != self.revision.chunk.solid_count()
+        if !same_except(&staged.chunk, &self.revision.chunk, cell)
+            || staged.chunk.solid_count() + 1 != self.revision.chunk.solid_count()
             || staged.chunk.index(cell) != Some(AIR)
             || staged.grid.is_solid(cell)
         {
@@ -382,9 +460,12 @@ impl OfflineHill {
 
     /// Undoes the outstanding removal, exactly, if the player is clear of it.
     ///
-    /// The candidate revision is derived first. It must reproduce the pristine
-    /// chunk, which is the exact-index guarantee: the recorded palette index,
-    /// not merely any solid one, is written back. It must also pass [`fits`] for
+    /// The candidate revision is derived first. It must differ from the current
+    /// chunk at the emptied cell only, and it must put the recorded palette
+    /// index, not merely any solid one, back there: that is the exact-index
+    /// guarantee. It is checked against the current revision rather than a
+    /// pristine one, so an undo of a later removal leaves any earlier completed
+    /// move exactly where it was put. It must also pass [`fits`] for
     /// [`PlayerBox::DEFAULT`] at `player_feet`; touching a cell face is allowed,
     /// overlapping it is not. A refused undo returns [`EditError::PlayerOverlap`]
     /// and leaves the pending removal and the whole current revision untouched,
@@ -392,10 +473,9 @@ impl OfflineHill {
     pub fn restore(&mut self, player_feet: Vec3) -> Result<Restore, EditError> {
         let pending = self.pending.ok_or(EditError::NothingPending)?;
         let staged = Revision::derive(self.encoded_with(pending.cell, pending.index)?)?;
-        if staged.chunk != self.original {
-            return Err(EditError::Staging);
-        }
-        if staged.chunk.solid_count() != self.revision.chunk.solid_count() + 1
+        if !same_except(&staged.chunk, &self.revision.chunk, pending.cell)
+            || staged.chunk.index(pending.cell) != Some(pending.index)
+            || staged.chunk.solid_count() != self.revision.chunk.solid_count() + 1
             || !staged.grid.is_solid(pending.cell)
         {
             return Err(EditError::Staging);
@@ -409,6 +489,77 @@ impl OfflineHill {
             cell: pending.cell,
             index: pending.index,
         })
+    }
+
+    /// Places the block the outstanding removal holds against the face the ray
+    /// enters, using up the held slot.
+    ///
+    /// The ray is built and cast here, exactly as [`OfflineHill::remove_from`]
+    /// does, so a caller cannot name a cell: the destination is the one empty
+    /// cell across the entered face of whatever the ray hits within [`REACH`].
+    /// The whole candidate revision is derived and checked before anything is
+    /// committed, and a successful placement consumes the slot, so the removal
+    /// can no longer be undone and the block stays where it was put.
+    ///
+    /// Every refusal leaves the revision and the held slot exactly as they were;
+    /// the reasons are listed with the move in the module documentation.
+    pub fn place_from(
+        &mut self,
+        eye: Vec3,
+        direction: Vec3,
+        player_feet: Vec3,
+    ) -> Result<Placement, EditError> {
+        let pending = self.pending.ok_or(EditError::NothingPending)?;
+        let hit = self.pick_from(eye, direction)?.ok_or(EditError::Miss)?;
+        let cell = self.placeable(&hit)?;
+
+        // Stage the whole next revision, then commit it in one assignment.
+        let staged = Revision::derive(self.encoded_with(cell, pending.index)?)?;
+        if !same_except(&staged.chunk, &self.revision.chunk, cell)
+            || staged.chunk.index(cell) != Some(pending.index)
+            || staged.chunk.solid_count() != self.revision.chunk.solid_count() + 1
+            || !staged.grid.is_solid(cell)
+        {
+            return Err(EditError::Staging);
+        }
+        if !fits(&staged.grid, player_feet, PLAYER) {
+            return Err(EditError::PlayerOverlap);
+        }
+        self.revision = staged;
+        self.pending = None;
+        Ok(Placement {
+            cell,
+            index: pending.index,
+            from: pending.cell,
+            hit,
+        })
+    }
+
+    /// The cell a placement against `hit` would fill.
+    ///
+    /// The destination is one step out along the entered face's normal. The
+    /// picker only reports a face for a cell it entered from outside the world,
+    /// and the cell it came from is empty by construction — the ray passed
+    /// through it — so [`EditError::OutsideWorld`] and [`EditError::Occupied`]
+    /// cannot be provoked through [`OfflineHill::place_from`]. They are guards
+    /// against a hit the picker cannot produce, pinned by their own tests.
+    fn placeable(&self, hit: &Hit) -> Result<Cell, EditError> {
+        let face = hit.face.ok_or(EditError::NoFace)?;
+        let cell = self.cell_of(hit.cell)?;
+        let step = face.step();
+        let dims = self.dims();
+        let mut neighbour = [0usize; 3];
+        for (axis, &value) in cell.iter().enumerate() {
+            let moved = value as i64 + i64::from(step[axis]);
+            if moved < 0 || moved >= dims[axis] as i64 {
+                return Err(EditError::OutsideWorld);
+            }
+            neighbour[axis] = moved as usize;
+        }
+        match self.revision.chunk.index(neighbour) {
+            Some(AIR) => Ok(neighbour),
+            _ => Err(EditError::Occupied),
+        }
     }
 
     /// Highest supported spawn pose in the current revision.
@@ -860,5 +1011,226 @@ mod tests {
         assert!(hill.pending().is_none());
         assert_eq!(hill.grid(), &original_grid);
         assert_same_mesh(hill.mesh(), &original_mesh);
+    }
+
+    /// The platform cell west of the marker, and the ray that fills it.
+    ///
+    /// The eye is above the summit and the direction drops two and a half cells
+    /// for every cell it travels west, so the ray enters the top face of the slab
+    /// cell below `WEST` and leaves the one empty cell above it as the target.
+    const WEST: Cell = [7, 6, 8];
+
+    fn west_eye() -> Vec3 {
+        Vec3::new(8.5, 8.5, 8.5)
+    }
+
+    fn west_look() -> Vec3 {
+        Vec3::new(-1.0, -2.5, 0.0)
+    }
+
+    /// A feet pose clear of both the marker cell and `WEST`.
+    fn clear_feet() -> Vec3 {
+        Vec3::new(9.5, 6.0, 8.5)
+    }
+
+    fn hit_at(cell: [i32; 3], face: Option<FaceDir>) -> Hit {
+        Hit {
+            cell,
+            face,
+            distance: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_move_places_the_held_index_across_the_entered_face() {
+        let paired = pair();
+        let mut hill = hill();
+        let removal = hill
+            .remove_from(marker_eye(), marker_look())
+            .expect("the marker ray hits within reach");
+        assert_eq!(removal.cell, MARKER);
+        assert_eq!(hill.solid_count(), 947);
+
+        let placement = hill
+            .place_from(west_eye(), west_look(), clear_feet())
+            .expect("the held block goes on the slab cell's far side");
+        assert_eq!(placement.cell, WEST);
+        assert_eq!(placement.index, MARKER_INDEX);
+        assert_eq!(placement.from, MARKER);
+        assert_eq!(placement.hit.cell, [7, 5, 8]);
+        assert_eq!(placement.hit.face, Some(FaceDir::PosY));
+        assert!(
+            (2.6..=REACH).contains(&placement.hit.distance),
+            "the entered face is two and a half cells down: {}",
+            placement.hit.distance
+        );
+
+        // The block moved, it was not copied: the world has the same count, the
+        // source cell stays air and the slot is used up.
+        assert_eq!(hill.solid_count(), 948);
+        assert_eq!(hill.index(MARKER), Some(AIR));
+        assert_eq!(hill.index(WEST), Some(MARKER_INDEX));
+        assert!(hill.pending().is_none());
+        assert!(hill.grid().is_solid(WEST));
+        assert!(!hill.grid().is_solid(MARKER));
+
+        // An independent oracle: the plain fixture, minus the restorable marker
+        // cell, plus the one cell the placement filled.
+        let mut expected = grid_of(&paired.without_marker);
+        assert!(expected.set_solid(WEST, true));
+        assert_eq!(hill.grid(), &expected);
+    }
+
+    #[test]
+    fn placing_against_the_face_the_removal_exposed_puts_the_block_back() {
+        let paired = pair();
+        let mut hill = hill();
+        hill.remove_from(marker_eye(), marker_look())
+            .expect("the marker ray hits within reach");
+
+        // Straight down into the emptied cell: the entered face is its own floor,
+        // so the held block goes back exactly where it came from. Standing on the
+        // cell's top face is a contact, not an overlap.
+        let placement = hill
+            .place_from(
+                Vec3::new(8.5, 7.2, 8.5),
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::new(8.5, 7.0, 8.5),
+            )
+            .expect("the emptied cell's floor is in reach");
+        assert_eq!(placement.cell, MARKER);
+        assert_eq!(placement.from, MARKER);
+        assert_eq!(placement.index, MARKER_INDEX);
+        assert!(hill.pending().is_none());
+        assert_eq!(hill.solid_count(), 948);
+        assert_eq!(hill.index(MARKER), Some(MARKER_INDEX));
+        assert_eq!(hill.grid(), &grid_of(&paired.with_marker));
+    }
+
+    #[test]
+    fn every_placement_refusal_leaves_the_held_block_and_the_revision_alone() {
+        let mut hill = hill();
+
+        // Nothing is held before a removal.
+        assert_eq!(
+            hill.place_from(west_eye(), west_look(), clear_feet()),
+            Err(EditError::NothingPending)
+        );
+
+        // The guards a picked hit cannot reach: no entered face, a neighbour that
+        // already holds a block, and a neighbour outside the chunk.
+        assert_eq!(
+            hill.placeable(&hit_at([8, 5, 8], None)),
+            Err(EditError::NoFace)
+        );
+        assert_eq!(
+            hill.placeable(&hit_at([8, 5, 8], Some(FaceDir::PosY))),
+            Err(EditError::Occupied),
+            "the marker sits on that cell's top face"
+        );
+        assert_eq!(
+            hill.placeable(&hit_at([0, 0, 0], Some(FaceDir::NegX))),
+            Err(EditError::OutsideWorld)
+        );
+        assert_eq!(
+            hill.placeable(&hit_at([15, 15, 15], Some(FaceDir::PosY))),
+            Err(EditError::OutsideWorld)
+        );
+
+        hill.remove_from(marker_eye(), marker_look())
+            .expect("the marker ray hits within reach");
+        let pending = hill.pending();
+        let grid = hill.grid().clone();
+        let mesh = hill.mesh().clone();
+
+        // No solid cell that way.
+        assert_eq!(
+            hill.place_from(marker_eye(), Vec3::new(0.0, 0.0, 1.0), clear_feet()),
+            Err(EditError::Miss)
+        );
+        // The eye is inside a solid cell, so the ray enters no face.
+        assert_eq!(
+            hill.place_from(
+                Vec3::new(8.5, 5.5, 8.5),
+                Vec3::new(0.0, -1.0, 0.0),
+                clear_feet()
+            ),
+            Err(EditError::NoFace)
+        );
+        // A zero direction is a ray error, not a miss.
+        assert_eq!(
+            hill.place_from(marker_eye(), Vec3::ZERO, clear_feet()),
+            Err(EditError::Ray(RayError::ZeroDirection))
+        );
+        // The player box stands in the destination cell.
+        assert_eq!(
+            hill.place_from(west_eye(), west_look(), Vec3::new(7.5, 6.0, 8.5)),
+            Err(EditError::PlayerOverlap)
+        );
+
+        // Every refusal above changed nothing: the same held block, the same
+        // revision and the same derived geometry.
+        assert_eq!(hill.pending(), pending);
+        assert_eq!(hill.solid_count(), 947);
+        assert_eq!(hill.index(WEST), Some(AIR));
+        assert_eq!(hill.grid(), &grid);
+        assert_same_mesh(hill.mesh(), &mesh);
+
+        // The player clear of the cell makes the very same placement succeed, so
+        // the refusals were retryable rather than final.
+        let placement = hill
+            .place_from(west_eye(), west_look(), clear_feet())
+            .expect("a clear player box accepts the same placement");
+        assert_eq!(placement.cell, WEST);
+        assert_eq!(hill.index(WEST), Some(MARKER_INDEX));
+    }
+
+    #[test]
+    fn an_undo_after_a_move_restores_only_the_later_removal() {
+        let paired = pair();
+        let mut hill = hill();
+        hill.remove_from(marker_eye(), marker_look())
+            .expect("the marker ray hits within reach");
+        let placement = hill
+            .place_from(west_eye(), west_look(), clear_feet())
+            .expect("the held block goes on the slab cell's far side");
+        assert_eq!(placement.cell, WEST);
+        assert_eq!(hill.solid_count(), 948);
+
+        // A second, independent removal: the grass cell under the summit.
+        let second = hill
+            .remove_from(Vec3::new(7.5, 8.0, 7.5), Vec3::new(0.0, -1.0, 0.0))
+            .expect("the grass top is in reach from above");
+        assert_eq!(second.cell, [7, 5, 7]);
+        assert_eq!(second.index, 3);
+        assert_eq!(hill.solid_count(), 947);
+
+        // The undo puts that one block back and nothing else. This was refused
+        // as a staging failure while the check compared the whole chunk with the
+        // pristine fixture, because the chunk no longer equals it.
+        let restored = hill
+            .restore(Vec3::new(7.5, 6.0, 7.5))
+            .expect("the grass top face holds the player clear");
+        assert_eq!(
+            restored,
+            Restore {
+                cell: [7, 5, 7],
+                index: 3,
+            }
+        );
+        assert_eq!(hill.solid_count(), 948);
+        assert_eq!(hill.index([7, 5, 7]), Some(3));
+        assert_eq!(
+            hill.index(WEST),
+            Some(MARKER_INDEX),
+            "the completed move is untouched by the undo"
+        );
+        assert_eq!(hill.index(MARKER), Some(AIR), "the block did not come back");
+        assert!(hill.pending().is_none());
+
+        let mut expected = grid_of(&paired.with_marker);
+        assert!(expected.set_solid(MARKER, false));
+        assert!(expected.set_solid(WEST, true));
+        assert_eq!(hill.grid(), &expected);
     }
 }
