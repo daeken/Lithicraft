@@ -30,13 +30,6 @@
 #    the manifests is the minimum supported floor, not the pinned build.
 #  * Nothing here touches ci.yml or macOS; this file adds no coverage for the
 #    platform the project actually ships on.
-#
-# Status: commands sanity-checked locally on macOS arm64 (rustc 1.99.1) against
-# the x86_64-pc-windows-gnu, x86_64-pc-windows-msvc and x86_64-unknown-linux-gnu
-# targets, which all pass with the current manifests. No hosted run of this
-# workflow has been observed yet. That local cross-check is still not Linux or
-# Windows evidence: cargo check executes build scripts for the host and never
-# links the target.
 
 name: Portability
 
