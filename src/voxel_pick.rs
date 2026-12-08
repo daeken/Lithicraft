@@ -49,12 +49,13 @@
 //! is normalized once, so [`Hit::distance`] is always in fixture world units.
 //! A valid ray that finds no solid cell within its range returns `None`.
 //!
-//! This module is a prototype with unit tests only. Its limits and boundary
-//! rules are Lithicraft conventions, not observed client or server behavior.
+//! Its limits and boundary rules are Lithicraft conventions, not observed
+//! client or server behavior.
 
-// The prototype ships with unit tests but no host consumer yet: nothing calls
-// `pick` from the window, the fixture render or the network path. Remove this
-// allowance once a caller wires it in.
+// The window's Play view and the offscreen preview both call `pick`, but the
+// accessors and constants on `Ray` still only appear in tests, so the module
+// keeps this allowance rather than annotating each of them. The network path
+// and the fixture render use none of it.
 #![allow(dead_code)]
 
 use std::fmt;
