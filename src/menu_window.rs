@@ -542,7 +542,7 @@ impl SolidVoxels for GridVoxels<'_> {
     }
 }
 
-/// The entering-face quad of `selection`, in world space.
+/// `base` plus the entering-face quad of `selection`, in world space.
 ///
 /// The quad is the same one the offscreen selection preview draws: the selected
 /// cell's face, pushed [`SELECTION_OFFSET`] outward along its own normal so it
@@ -550,20 +550,36 @@ impl SolidVoxels for GridVoxels<'_> {
 /// [`PlayWorld::origin_y`] into the scene's world height. It carries the
 /// selection colour and the renderer's own per-vertex shading, so it is drawn by
 /// the same depth-tested pass as the slabs.
-fn highlight_mesh(world: &PlayWorld, selection: Selection) -> Mesh {
-    let mut mesh = Mesh::from_voxel_faces(&[VoxelFace {
+///
+/// It is appended to `base` rather than drawn on its own, because
+/// [`Renderer::set_mesh`] replaces everything the scene draws: a quad-only mesh
+/// hid the slabs whenever something was targeted. The quad's indices are rebased
+/// onto `base`'s vertex range with checked arithmetic, so a range that cannot fit
+/// `u32` returns `None` and the caller keeps the plain terrain.
+fn highlight_mesh(world: &PlayWorld, base: &Mesh, selection: Selection) -> Option<Mesh> {
+    let mut quad = Mesh::from_voxel_faces(&[VoxelFace {
         cell: selection.cell,
         dir: selection.face,
         color: SELECTION_COLOR,
     }]);
     let [dx, dy, dz] = selection.face.step();
     let offset = [dx as f32, dy as f32, dz as f32].map(|value| value * SELECTION_OFFSET);
-    for vertex in &mut mesh.vertices {
+    for vertex in &mut quad.vertices {
         vertex.position[0] += offset[0];
         vertex.position[1] += world.origin_y() + offset[1];
         vertex.position[2] += offset[2];
     }
-    mesh
+
+    let first = u32::try_from(base.vertices.len()).ok()?;
+    let indices: Vec<u32> = quad
+        .indices
+        .iter()
+        .map(|index| first.checked_add(*index))
+        .collect::<Option<Vec<_>>>()?;
+    let mut mesh = base.clone();
+    mesh.vertices.extend(quad.vertices);
+    mesh.indices.extend(indices);
+    Some(mesh)
 }
 
 /// `point` translated from world Y into the grid's rows.
@@ -1308,7 +1324,17 @@ impl WindowState {
         }
         self.selection = selection;
         let mesh = match selection {
-            Some(selection) => highlight_mesh(self.client.world(), selection),
+            Some(selection) => {
+                match highlight_mesh(self.client.world(), &self.base_mesh, selection) {
+                    Some(mesh) => mesh,
+                    None => {
+                        println!(
+                            "selection: the scene mesh is too large to highlight; drawing it plain"
+                        );
+                        self.base_mesh.clone()
+                    }
+                }
+            }
             None => self.base_mesh.clone(),
         };
         self.scene.set_mesh(&self.gpu, &mesh);
@@ -1693,7 +1719,9 @@ fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pixels::{MarkerSignature, marker_stats};
+    use crate::mesh::Vertex;
+    use crate::pixels::{BBox, MarkerSignature, marker_stats, srgb_encode};
+    use crate::render::OffscreenImage;
     use crate::scene::Slab;
     use lithicraft::ui::{Button, Target};
 
@@ -3119,26 +3147,42 @@ mod tests {
 
     #[test]
     fn the_highlight_is_the_entering_face_offset_outward_in_world_space() {
+        let scene = WorldScene::default_smoke();
         let world = world();
+        let base = Mesh::from_scene(&scene);
         let top = Selection {
             cell: [8, 1, 8],
             face: FaceDir::PosY,
             distance: 3.0,
         };
-        let mesh = highlight_mesh(&world, top);
-        assert_eq!(mesh.vertices.len(), 4, "one quad per selected face");
-        assert_eq!(mesh.indices.len(), 6);
-        assert_eq!(mesh.marker_vertices, 0..0);
-        for vertex in &mesh.vertices {
+        let mesh = highlight_mesh(&world, &base, top).expect("the fixture mesh fits u32");
+        assert_eq!(
+            mesh.vertices.len(),
+            base.vertices.len() + 4,
+            "one quad per selected face"
+        );
+        assert_eq!(mesh.indices.len(), base.indices.len() + 6);
+        assert_eq!(mesh.marker_vertices, base.marker_vertices);
+        assert_eq!(
+            &mesh.vertices[..base.vertices.len()],
+            &base.vertices[..],
+            "the terrain vertices must be the ones `base` already had"
+        );
+        let quad = &mesh.vertices[base.vertices.len()..];
+        for vertex in quad {
             assert_eq!(vertex.color, SELECTION_COLOR);
         }
-        let (min, max) = mesh.bounds().expect("a quad has bounds");
-        // World y 0 is the slab top; the quad sits above it by the offset and
-        // spans the cell's one-unit footprint.
-        let top_y = SELECTION_OFFSET;
+        let (min, max) = vertex_bounds(quad).expect("a quad has bounds");
+        // The cell's top plane is grid row 2, which `origin_y` maps to the slab
+        // top at world y 0; the quad sits above it by the offset and spans the
+        // cell's one-unit footprint.
+        let top_y = world.origin_y() + 2.0 + SELECTION_OFFSET;
         let close = |a: f32, b: f32| (a - b).abs() <= 1.0e-5;
         assert!(close(min[0], 8.0) && close(max[0], 9.0), "{min:?}..{max:?}");
-        assert!(close(min[1], top_y) && close(max[1], top_y));
+        assert!(
+            close(min[1], top_y) && close(max[1], top_y),
+            "{min:?}..{max:?}"
+        );
         assert!(close(min[2], 8.0) && close(max[2], 9.0), "{min:?}..{max:?}");
 
         // A side face moves only on its own axis and keeps the world height.
@@ -3147,16 +3191,93 @@ mod tests {
             face: FaceDir::NegX,
             distance: 3.0,
         };
-        let (min, max) = highlight_mesh(&world, side)
-            .bounds()
-            .expect("a quad has bounds");
+        let mesh = highlight_mesh(&world, &base, side).expect("the fixture mesh fits u32");
+        let (min, max) = vertex_bounds(&mesh.vertices[base.vertices.len()..]).expect("a quad");
         assert!(close(min[0], 8.0 - SELECTION_OFFSET));
         assert!(close(max[0], 8.0 - SELECTION_OFFSET));
         assert!(
-            close(min[1], -1.0) && close(max[1], 0.0),
+            close(min[1], world.origin_y() + 1.0) && close(max[1], world.origin_y() + 2.0),
             "{min:?}..{max:?}"
         );
         assert!(close(min[2], 8.0) && close(max[2], 9.0));
+    }
+
+    /// The mesh `show_selection` uploads while something is targeted: the whole
+    /// terrain, with the highlight appended rather than swapped in for it.
+    #[test]
+    fn the_highlight_composes_with_the_terrain_instead_of_replacing_it() {
+        let scene = WorldScene::default_smoke();
+        let world = world();
+        let base = Mesh::from_scene(&scene);
+        assert!(
+            base.triangle_count() >= 12 * 4,
+            "the fixture draws four slabs, so a quad-only mesh would visibly hide them"
+        );
+        assert!(
+            !base.marker_vertices.is_empty(),
+            "the fixture mesh marks its marker vertices"
+        );
+
+        for selection in [
+            Selection {
+                cell: [8, 1, 8],
+                face: FaceDir::PosY,
+                distance: 3.0,
+            },
+            Selection {
+                cell: [8, 1, 8],
+                face: FaceDir::NegX,
+                distance: 3.0,
+            },
+            Selection {
+                cell: [0, 4, 0],
+                face: FaceDir::PosZ,
+                distance: 5.0,
+            },
+        ] {
+            let mesh = highlight_mesh(&world, &base, selection).expect("the fixture mesh fits u32");
+            assert_eq!(
+                mesh.triangle_count(),
+                base.triangle_count() + 2,
+                "the highlight adds one face to the drawn terrain for {selection:?}"
+            );
+            assert_eq!(mesh.vertices.len(), base.vertices.len() + 4);
+            assert_eq!(
+                &mesh.vertices[..base.vertices.len()],
+                &base.vertices[..],
+                "the terrain keeps every vertex it had"
+            );
+            assert_eq!(
+                &mesh.indices[..base.indices.len()],
+                &base.indices[..],
+                "the terrain keeps every triangle it had"
+            );
+
+            // The appended indices address only the appended vertices, rebased
+            // by the base mesh's vertex count, so no new triangle reaches back
+            // into the terrain's index range.
+            let quad = Mesh::from_voxel_faces(&[VoxelFace {
+                cell: selection.cell,
+                dir: selection.face,
+                color: SELECTION_COLOR,
+            }]);
+            let expected: Vec<u32> = quad
+                .indices
+                .iter()
+                .map(|index| index + base.vertices.len() as u32)
+                .collect();
+            assert_eq!(&mesh.indices[base.indices.len()..], &expected[..]);
+            assert!(
+                mesh.indices
+                    .iter()
+                    .all(|index| (*index as usize) < mesh.vertices.len()),
+                "every index must address a vertex that exists"
+            );
+            assert_eq!(
+                mesh.marker_vertices, base.marker_vertices,
+                "the marker range still names the marker, not the quad"
+            );
+        }
     }
 
     #[test]
@@ -3255,7 +3376,8 @@ mod tests {
             "the plain fixture must show no selection colour: {plain:?}"
         );
 
-        renderer.set_mesh(&gpu, &highlight_mesh(&world, selection));
+        let composed = highlight_mesh(&world, &mesh, selection).expect("the fixture mesh fits u32");
+        renderer.set_mesh(&gpu, &composed);
         let lit = render::render_offscreen(&gpu, &mut renderer, width, height)
             .expect("highlighted render");
         let stats = marker_stats(&lit, &signature);
@@ -3295,7 +3417,29 @@ mod tests {
             "the highlight covers too much of the frame: {stats:?}"
         );
 
-        // A miss keeps the plain frame: no selection colour anywhere.
+        // Composing, not substituting: outside the highlight the frame is the
+        // plain frame, pixel for pixel, so the terrain the window used to hide
+        // is still drawn. The box is dilated because the quad is drawn
+        // `SELECTION_OFFSET` above the slab it hugs, which shifts its silhouette
+        // by a pixel or two at this eye height.
+        let clear = clear_bytes();
+        let (examined, changed, terrain) =
+            compare_outside(&base, &lit, bbox, HIGHLIGHT_MARGIN, clear);
+        println!(
+            "metal: {terrain} terrain px of {examined} outside the highlight box ({changed} changed)"
+        );
+        assert_eq!(
+            changed, 0,
+            "the highlighted frame must keep the plain frame outside the highlight box"
+        );
+        assert!(
+            terrain >= 2000,
+            "the frame must still draw a substantial amount of terrain around the highlight: \
+             {terrain} of {examined} px"
+        );
+
+        // A miss keeps the plain frame: no selection colour anywhere, and the
+        // exact bytes the terrain-only mesh drew before the highlight existed.
         renderer.set_mesh(&gpu, &mesh);
         let miss =
             render::render_offscreen(&gpu, &mut renderer, width, height).expect("miss render");
@@ -3304,6 +3448,98 @@ mod tests {
             0,
             "a frame without a hit must draw no highlight"
         );
+        let bytes_changed = miss
+            .rgba
+            .iter()
+            .zip(base.rgba.iter())
+            .filter(|(miss, base)| miss != base)
+            .count();
+        assert_eq!(
+            bytes_changed, 0,
+            "dropping the highlight must redraw the plain frame exactly"
+        );
+    }
+
+    /// Pixels of slack around the highlight's box when asking whether the rest
+    /// of the frame is unchanged.
+    const HIGHLIGHT_MARGIN: u32 = 4;
+
+    /// Bounds of a vertex slice, the same [`Mesh::bounds`] computes for a whole
+    /// mesh.
+    fn vertex_bounds(vertices: &[Vertex]) -> Option<([f32; 3], [f32; 3])> {
+        let mut iter = vertices.iter();
+        let first = iter.next()?.position;
+        let (mut min, mut max) = (first, first);
+        for vertex in iter {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(vertex.position[axis]);
+                max[axis] = max[axis].max(vertex.position[axis]);
+            }
+        }
+        Some((min, max))
+    }
+
+    /// The sRGB bytes the renderer clears the target to.
+    ///
+    /// Deciding how much *terrain* a frame holds needs a reference for "empty";
+    /// this is [`render::CLEAR_COLOR`] through the same encode an sRGB target
+    /// applies. It is compared with a tolerance, because the GPU's rounding need
+    /// not match `round()`.
+    fn clear_bytes() -> [u8; 4] {
+        let clear = render::CLEAR_COLOR;
+        let encode = |value: f64| (srgb_encode(value as f32) * 255.0).round() as u8;
+        [
+            encode(clear.r),
+            encode(clear.g),
+            encode(clear.b),
+            encode(clear.a),
+        ]
+    }
+
+    /// Whether two RGBA8 colors agree within the GPU's own rounding.
+    fn near_color(a: [u8; 4], b: [u8; 4]) -> bool {
+        a.iter().zip(b.iter()).all(|(a, b)| a.abs_diff(*b) <= 2)
+    }
+
+    /// Compares two frames outside `bbox` dilated by `margin`.
+    ///
+    /// Returns the number of pixels in that region, how many of them differ
+    /// between the frames, and how many are terrain rather than the clear color.
+    fn compare_outside(
+        before: &OffscreenImage,
+        after: &OffscreenImage,
+        bbox: BBox,
+        margin: u32,
+        clear: [u8; 4],
+    ) -> (usize, usize, usize) {
+        assert_eq!(
+            (before.width, before.height),
+            (after.width, after.height),
+            "frames of different sizes cannot be compared"
+        );
+        let mut examined = 0;
+        let mut changed = 0;
+        let mut terrain = 0;
+        for y in 0..before.height {
+            for x in 0..before.width {
+                let inside = x >= bbox.min_x.saturating_sub(margin)
+                    && x <= bbox.max_x.saturating_add(margin)
+                    && y >= bbox.min_y.saturating_sub(margin)
+                    && y <= bbox.max_y.saturating_add(margin);
+                if inside {
+                    continue;
+                }
+                examined += 1;
+                let pixel = before.pixel(x, y);
+                if pixel != after.pixel(x, y) {
+                    changed += 1;
+                }
+                if !near_color(pixel, clear) {
+                    terrain += 1;
+                }
+            }
+        }
+        (examined, changed, terrain)
     }
 
     /// Projects a world point to pixel coordinates, or `None` behind the camera.
