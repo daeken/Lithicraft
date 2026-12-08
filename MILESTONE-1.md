@@ -9,7 +9,7 @@
 | Area | M1 target | Out of scope |
 |---|---|---|
 | Client | Lithicraft → official BDS; address and port, supported LAN login, spawn, first chunks, camera and basic movement, disconnect/rejoin | Microsoft/Xbox sign-in, Internet play, discovery, Realms, inventory, block edits, mobs, gameplay parity |
-| Server | Unmodified official BDS on a supported Ubuntu x86-64 host; isolated world with no plug-ins or required packs | Implementing a Lithicraft server or accepting inbound Bedrock client sessions |
+| Server | Unmodified official BDS on Ubuntu 22.04 LTS or later (x86-64), per the current [download page](https://www.minecraft.net/en-us/download/server/bedrock); isolated world with no plug-ins or required packs | Implementing a Lithicraft server or accepting inbound Bedrock client sessions |
 | Formats | One Bedrock network protocol: RakNet transport, negotiated session/batch framing, required login/session packets, and only the block palettes and chunk encodings actually used by the test world's spawn area; map supported states to Lithicraft IDs | Bedrock LevelDB saves, `.mcworld`, `.mcpack`, `.mcaddon`, importing assets, Java Edition, other Bedrock versions |
 | Platforms | Native macOS arm64/Metal is the only Lithicraft compatibility gate; stock Windows x64 Bedrock is the proposed control client. Windows x64/D3D12 and Linux x86-64/Vulkan are subsequent Lithicraft smoke targets, not M1 promises. | Mobile, consoles, browsers, packaging and installers |
 
