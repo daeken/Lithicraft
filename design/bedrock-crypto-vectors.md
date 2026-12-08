@@ -19,8 +19,8 @@ released for reuse in Lithicraft.
 
 | What | Where | Method / member |
 |---|---|---|
-| Cipher | `/Users/daeken/projects/Amethyx/BedrockProtocol/Crypto.cs` | `BedrockCipher`: `CreatePair`, `InitIv`, `XorKeystream`, `EncryptPacket`, `DecryptPacket`, `ComputeTrailer` |
-| Tests | `/Users/daeken/projects/Amethyx/Tests/CryptoSeamTests.cs` | `CryptoSeamTests.BedrockCipher_RoundTripsAndValidatesTrailer`, `CryptoSeamTests.BedrockCipher_TamperedTrailerRejected`, `CrossImplCryptoTests.BedrockCipher_CrossImpl_ScEncrypts_BclDecrypts` |
+| Cipher | `Amethyx/BedrockProtocol/Crypto.cs` | `BedrockCipher`: `CreatePair`, `InitIv`, `XorKeystream`, `EncryptPacket`, `DecryptPacket`, `ComputeTrailer` |
+| Tests | `Amethyx/Tests/CryptoSeamTests.cs` | `CryptoSeamTests.BedrockCipher_RoundTripsAndValidatesTrailer`, `CryptoSeamTests.BedrockCipher_TamperedTrailerRejected`, `CrossImplCryptoTests.BedrockCipher_CrossImpl_ScEncrypts_BclDecrypts` |
 
 The file's own header comment makes the version claim transcribed in section 2:
 "AES-256-CTR with IV = SecretKey[:12] || 0x00000002" for "protocol >=428", with an
@@ -255,20 +255,17 @@ ordering protection beyond the counter inside the hash.
 None of the following has been done. Each is a falsifier for this note, not a
 formality:
 
-1. Capture one encrypted session between a **stock client** and the pinned
-   **BDS 1.26.66.1** (protocol 2225) on the M1 isolated LAN, and recover the
-   negotiated secret the way the client does.
-2. Compare the first post-handshake encrypted packet against section 5-shaped output:
-   same key, `pos = 0`, `n = 0`, one packet.
-3. A single byte of disagreement falsifies the transcription **for 2225**; this file
-   then becomes historical, the scheme belongs to an older protocol range, and it
-   must not be cited for the pin.
+1. Once the transport, exact BDS release and login path are independently verified,
+   run an authorized Lithicraft test session on the isolated lab network. Use only
+   the key material belonging to that session in memory; do not save or share it.
+2. Compare the first post-handshake packet received by the test client against
+   section 5-shaped output: same key, `pos = 0`, `n = 0`, one packet.
+3. A disagreement with a verified key and packet boundary means the vectors cannot
+   be used as evidence for that release until the difference is explained.
 
-This lane produced no evidence either way. There is no pinned BDS build on this
-machine -- only a Windows x64 `1.21.11401.0` APPX archive, which is not the pin and
-was not analysed. Do not read the absence of contrary evidence as confirmation:
-proprietary clients ship general-purpose crypto libraries for unrelated reasons, and
-string-level inspection of a stripped binary could not settle this even if attempted.
+There is no M1 pin or live Bedrock encryption evidence yet. The vectors prove the
+legacy construction only; properties of general-purpose crypto libraries bundled
+with a game are not evidence about its negotiated session cipher.
 
 Until step 2 succeeds, everything here is a **regression harness for a legacy
 description**. A passing test proves only "our implementation agrees with our
