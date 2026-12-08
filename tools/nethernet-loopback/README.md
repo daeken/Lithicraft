@@ -6,6 +6,15 @@ partner guide names, and exchange fragment-framed synthetic protocol-2225
 `RequestNetworkSettings` / `NetworkSettings` messages without ever sending
 `Login`.
 
+The settings transaction is not scripted in this tool. It is run by the project's
+bounded driver, `src/bedrock/settings_driver.rs`, included by path (so its own
+tests run here too), with this tool's live data channel as the injected channel and
+an `Instant`-derived monotonic clock as the injected time source. The driver's one
+send, one reply and one close therefore cross a real SCTP association, and its
+redacted trace (packet ids, message lengths, close outcome) is printed beside the
+exact frames. There is no second settings state machine and no second fragment
+implementation in this crate.
+
 It is an opt-in crate: its own `Cargo.toml`, its own `Cargo.lock`, and its own
 `[workspace]` root. It is not a dependency of the `lithicraft` package and adds
 nothing to the client build, the render smoke test, or the root `Cargo.lock`.
@@ -29,13 +38,23 @@ Proved by the run:
   labels and options: `ReliableDataChannel` ordered and reliable, and
   `UnreliableDataChannel` unordered with `maxRetransmits = 0`. Both sides report
   `maxMessageSize = 262144` from the SCTP association.
-- A 6-byte `RequestNetworkSettings` message framed with the guide's one-byte
-  fragment header (header `00`, complete message) round-trips exactly, decodes to
-  packet id 193 and protocol 2225, and gets a 12-byte `NetworkSettings` reply
-  (header `00`, id 143) whose bytes and typed fields match the fixture exactly.
 - A 3000-byte synthetic payload on the reliable channel is split into three
   fragments with headers `[2, 1, 0]` and reassembles byte for byte; a short probe
-  on the unreliable channel arrives with header `00`.
+  on the unreliable channel arrives with header `00`. Both run before the settings
+  transaction, because the driver closes the reliable channel when it is done.
+- The integrated driver then runs the settings transaction on that same live
+  channel: exactly one `RequestNetworkSettings` send, framed with the guide's
+  one-byte fragment header (header `00`, complete message, `00 c1 01 00 00 08 b1`),
+  one accepted `NetworkSettings` reply (header `00`, id 143,
+  `00 8f 01 01 00 00 00 00 00 00 00 00 00`) whose bytes and typed fields match the
+  fixture exactly, and exactly one close call.
+- The driver ends in `Closed`: its trace is `[RequestSent { packet_id: 193,
+  message_len: 6 }, ReplyReceived { packet_id: 143, message_len: 12 }, Closed]` (no
+  payload bytes), `finish()` is an idempotent no-op when called twice, and a
+  further `poll()` is refused as `WrongState { state: Closed }`.
+- The driver's close is real: afterwards the server's channel registry no longer
+  has `ReliableDataChannel` and the client's channel reports `Closed`. The report
+  prints `close_calls=1`, so a second close would show up.
 - Only packet ids 193 and 143 are seen. `Login` (id 1) is never built or sent.
 - No STUN/TURN server appears in either SDP, and neither SDP carries an
   `a=identity` line.
@@ -103,8 +122,37 @@ no server, no authentication, and no Bedrock login.
    socket, feeds received datagrams back with `handle_read`, and replays
    `poll_timeout`/`handle_timeout` until both sides report `Connected` and both
    channels are open.
-5. The scripted exchange: request -> reply, then a multi-fragment payload on the
-   reliable channel and a short unordered probe on the unreliable channel.
+5. Phase A: a multi-fragment payload on the reliable channel and a short unordered
+   probe on the unreliable channel.
+6. Phase B: the reliable channel is handed to the driver, which sends
+   `RequestNetworkSettings`, accepts one `NetworkSettings` reply from the scripted
+   server, closes the channel and returns the decoded reply. The harness then waits
+   until both peers have observed that close.
+
+## The settings driver, as wired here
+
+`src/bedrock/settings_driver.rs` is the project's single bounded
+request/reply/close transaction; this crate includes it and does not restate it.
+`src/settings_link.rs` supplies the two things the driver injects:
+
+- **Channel**: `send` fragments the message with the same fragment codec and the
+  same send helper the scripted exercise uses, then hands each frame to the real
+  `rtc` data channel; `recv` returns one fully reassembled message (the event loop
+  feeds frames in through a shared handle); `close` closes the real channel. A
+  refused send, receive or close reaches the driver as a `ChannelFault`; nothing
+  is queued and then reported as success.
+- **Clock**: milliseconds since the exchange started, from `Instant`.
+
+The driver's `Config::fixture()` envelope (64-byte message, two-byte packet id,
+ten-byte payload) is used as-is; only the timeout is replaced, with the time left
+until this tool's 20-second deadline. A stalled reply therefore ends as the
+driver's `TimedOut` rather than the outer timeout, and the driver's close path
+still runs on that failure. Nothing in that envelope is a stock-server claim.
+
+`cargo test` runs 38 tests here: the fixture, settings, fragment and driver suites
+(the driver's ten included), plus two for the receive-side hand-off, which check
+that three frames reassemble into one message and that a refused or empty frame
+becomes a recorded channel fault.
 
 ## Fragment framing
 
@@ -123,10 +171,12 @@ SCTP messages. The guide fixes no chunk size, only the header semantics.
 ## Packet envelope: fixture choice, not verified
 
 The two payloads come from the pinned schema module `src/bedrock/settings.rs`
-(release tag `v1.26.66`, protocol 2225) and are reused as-is. Around them this
-tool writes one unsigned LEB128 packet id followed by the payload, with **no**
-batch length prefix, **no** compression tag and **no** RakNet `0xFE` frame id, and
-puts that whole packet in one data-channel message.
+(release tag `v1.26.66`, protocol 2225) and are reused as-is. Around them the
+driver (for the request) and this tool's synthetic server (for the reply) write one
+unsigned LEB128 packet id followed by the payload, with **no** batch length prefix,
+**no** compression tag and **no** RakNet `0xFE` frame id, and put that whole packet
+in one data-channel message. The run asserts that the driver's bytes are exactly
+the fixture's request bytes, so the two encoders cannot drift apart unnoticed.
 
 That envelope is a fixture choice. Independent implementations disagree about
 the batch shape for NetherNet (gophertunnel gives `nethernet` a nil

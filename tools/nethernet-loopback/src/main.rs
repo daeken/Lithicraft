@@ -7,13 +7,21 @@
 //! messages wrapped in the guide's one-byte fragment framing. No `Login` (packet id
 //! 1) is sent, and there is no signaling listener, no identity, and no token.
 //!
+//! The settings transaction is not scripted here: it is run by the project's bounded
+//! driver (`src/bedrock/settings_driver.rs`, included by path), whose injected channel
+//! is this tool's live data channel. The driver's one send, one reply and one close
+//! therefore cross a real SCTP association instead of an in-memory fixture, and its
+//! redacted trace (packet ids, message lengths, close outcome) is printed next to the
+//! exact frames. The multi-fragment exercise runs before that hand-over, because the
+//! driver closes the reliable channel when its transaction ends.
+//!
 //! This is **not** evidence about stock Bedrock Dedicated Server. It does not
 //! exercise Mojang's HTTP signaling, `a=identity` assertions, admission, Bedrock
 //! login or encryption. The server side here is a synthetic peer we wrote.
 //!
 //! Dependencies: `rtc = 0.21.3` (webrtc-rs, MIT/Apache-2.0, sans-I/O) for
-//! ICE/DTLS/SCTP and data channels. The packet payloads and the fragment codec are
-//! the project's own modules, included by path, not copied.
+//! ICE/DTLS/SCTP and data channels. The packet payloads, the fragment codec and the
+//! settings driver are the project's own modules, included by path, not copied.
 //!
 //! Run: `cargo run --offline --manifest-path tools/nethernet-loopback/Cargo.toml`
 
@@ -27,17 +35,34 @@ mod nethernet_fragment;
 #[path = "../../../src/bedrock/settings.rs"]
 mod settings;
 
+// The bounded settings transaction is the project's single driver, included by path so its
+// tests run here too. It is written as `crate::bedrock::settings_driver` and imports
+// `crate::bedrock::settings`, so mirror that layout by re-export rather than copying either
+// file: one implementation, no second driver.
+#[path = "../../../src/bedrock/settings_driver.rs"]
+mod settings_driver;
+
+mod bedrock {
+    pub(crate) use crate::settings;
+    pub(crate) use crate::settings_driver;
+}
+
+mod settings_link;
+
 mod fixture;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use bedrock::settings_driver::{Config, Driver, Error as DriverError, Poll, State, TraceEvent};
 use bytes::BytesMut;
 use nethernet_fragment::{Channel, Reassembler, fragments};
-use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
+use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit, RTCDataChannelState};
 use rtc::peer_connection::RTCPeerConnection;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
 use rtc::peer_connection::configuration::setting_engine::{
@@ -56,6 +81,7 @@ use rtc::peer_connection::transport::{
 };
 use rtc::sansio::Protocol;
 use rtc::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
+use settings_link::{ExchangeClock, LinkHandle, LiveChannel};
 use tokio::net::UdpSocket;
 
 /// Labels from the partner guide, section 6.
@@ -84,7 +110,7 @@ const TEST_DEADLINE: Duration = Duration::from_secs(20);
 const OVERSIZED_BYTES: usize = 3_000;
 
 /// Decoded facts about a data channel, as observed by one peer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ChannelFacts {
     label: String,
     ordered: bool,
@@ -100,7 +126,9 @@ struct Inbound {
 
 /// One side of the proof: a peer connection, its UDP socket, and what it observed.
 struct Peer {
-    pc: RTCPeerConnection,
+    // Shared with the driver's channel, which needs the connection to send and close its
+    // channel while the event loop keeps pumping the same connection between polls.
+    pc: Rc<RefCell<RTCPeerConnection>>,
     socket: UdpSocket,
     local_addr: SocketAddr,
     state: RTCPeerConnectionState,
@@ -151,7 +179,7 @@ impl Peer {
             .with_context(|| format!("{role}: add host candidate"))?;
 
         Ok(Self {
-            pc,
+            pc: Rc::new(RefCell::new(pc)),
             socket,
             local_addr,
             state: RTCPeerConnectionState::New,
@@ -180,7 +208,7 @@ impl Peer {
 }
 
 /// A fragment-framed data-channel message, retained for exact-byte assertions.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Frame {
     header: u8,
     body: Vec<u8>,
@@ -193,18 +221,24 @@ impl Frame {
         out.extend_from_slice(&self.body);
         out
     }
+
+    /// Split one received data-channel message into its fragment header and body.
+    fn from_message(data: &[u8]) -> Option<Self> {
+        let (header, body) = data.split_first()?;
+        Some(Self {
+            header: *header,
+            body: body.to_vec(),
+        })
+    }
 }
 
-/// Progress flags and reassembly state for the scripted exchange.
+/// Progress flags and reassembly state for the scripted side of the exchange. The client's
+/// side of the settings transaction belongs to the driver, so it keeps no state here.
 struct Script {
     channels_verified: bool,
-    request_sent: bool,
     request_body: Option<Vec<u8>>,
-    request_frames: Vec<Frame>,
     reply_sent: bool,
-    reply_body: Option<Vec<u8>>,
     reply_frames: Vec<Frame>,
-    reply_settings: Option<settings::NetworkSettings>,
     oversized_sent: bool,
     oversized_frames: usize,
     oversized_headers: Vec<u8>,
@@ -213,21 +247,20 @@ struct Script {
     unreliable_received: bool,
     server_reliable: Reassembler,
     server_unreliable: Reassembler,
-    client_reliable: Reassembler,
     packet_ids: BTreeSet<u16>,
+    /// The channel shape both peers reported when the channels were verified, kept because
+    /// the driver closes the reliable channel before the report is built.
+    client_channels: Vec<(RTCDataChannelId, ChannelFacts)>,
+    server_channels: Vec<(RTCDataChannelId, ChannelFacts)>,
 }
 
 impl Script {
     fn new() -> Result<Self> {
         Ok(Self {
             channels_verified: false,
-            request_sent: false,
             request_body: None,
-            request_frames: Vec::new(),
             reply_sent: false,
-            reply_body: None,
             reply_frames: Vec::new(),
-            reply_settings: None,
             oversized_sent: false,
             oversized_frames: 0,
             oversized_headers: Vec::new(),
@@ -236,9 +269,73 @@ impl Script {
             unreliable_received: false,
             server_reliable: new_reassembler(Channel::Reliable, "server reliable")?,
             server_unreliable: new_reassembler(Channel::Unreliable, "server unreliable")?,
-            client_reliable: new_reassembler(Channel::Reliable, "client reliable")?,
             packet_ids: BTreeSet::new(),
+            client_channels: Vec::new(),
+            server_channels: Vec::new(),
         })
+    }
+
+    /// Consume one data-channel message the synthetic server received. The only messages it
+    /// expects are the synthetic multi-fragment probe (phase A) and the driver's request
+    /// (phase B), in that order.
+    fn server_frame(&mut self, label: &str, data: &[u8]) -> Result<()> {
+        match label {
+            RELIABLE_LABEL => {
+                let complete = self
+                    .server_reliable
+                    .push(data)
+                    .map_err(reassembler)?
+                    .map(<[u8]>::to_vec);
+                let Some(message) = complete else {
+                    return Ok(());
+                };
+                if !self.oversized_received {
+                    ensure!(
+                        message == fixture::oversized_probe(OVERSIZED_BYTES).as_slice(),
+                        "oversized payload did not round-trip byte for byte"
+                    );
+                    self.oversized_received = true;
+                } else if self.request_body.is_none() {
+                    let (id, payload) = fixture::decode_packet(&message)?;
+                    ensure!(
+                        id == settings::PACKET_ID_REQUEST_NETWORK_SETTINGS,
+                        "expected RequestNetworkSettings (193), got id {id}"
+                    );
+                    let request = settings::RequestNetworkSettings::from_payload(payload)?;
+                    request.verify_protocol(fixture::expected_request_version())?;
+                    ensure!(
+                        message == fixture::request_network_settings().as_slice(),
+                        "request bytes differ from the fixture: {}",
+                        hex(&message)
+                    );
+                    self.packet_ids.insert(id);
+                    println!(
+                        "[nethernet-loopback] server received the driver's request: 1 frame, body={}",
+                        hex(&message)
+                    );
+                    self.request_body = Some(message);
+                } else {
+                    bail!("unexpected extra reliable message on the server");
+                }
+            }
+            UNRELIABLE_LABEL => {
+                let complete = self
+                    .server_unreliable
+                    .push(data)
+                    .map_err(reassembler)?
+                    .map(<[u8]>::to_vec);
+                let Some(message) = complete else {
+                    return Ok(());
+                };
+                ensure!(
+                    message == fixture::unreliable_probe().as_slice(),
+                    "unreliable probe did not arrive intact"
+                );
+                self.unreliable_received = true;
+            }
+            other => bail!("server received a message on unexpected label {other:?}"),
+        }
+        Ok(())
     }
 }
 
@@ -253,11 +350,16 @@ struct Report {
     sctp_max_message_size: [Option<u32>; 2],
     ice_states: [Option<RTCIceTransportState>; 2],
     dtls_states: [Option<RTCDtlsTransportState>; 2],
-    request_frames: Vec<Frame>,
-    reply_frames: Vec<Frame>,
+    request_frames: Vec<Vec<u8>>,
+    reply_frames: Vec<Vec<u8>>,
     request_body: Vec<u8>,
     reply_body: Vec<u8>,
     reply_settings: settings::NetworkSettings,
+    driver_state: State,
+    driver_trace: Vec<TraceEvent>,
+    driver_timeout_millis: u64,
+    driver_deadline_millis: u64,
+    driver_close_calls: usize,
     oversized_frames: usize,
     oversized_headers: Vec<u8>,
     packet_ids: BTreeSet<u16>,
@@ -279,7 +381,7 @@ fn main() -> ExitCode {
         Ok(Ok(report)) => {
             print_report(&report);
             println!(
-                "[nethernet-loopback] PASS: transport + fragment framing + synthetic exchange"
+                "[nethernet-loopback] PASS: transport + fragment framing + driver-run settings exchange, no Login"
             );
             ExitCode::SUCCESS
         }
@@ -305,10 +407,12 @@ async fn run() -> Result<Report> {
     // reliable = ordered and reliable (defaults); unreliable = unordered, no retransmits.
     let reliable_id = client
         .pc
+        .borrow_mut()
         .create_data_channel(RELIABLE_LABEL, Some(RTCDataChannelInit::default()))?
         .id();
     let unreliable_id = client
         .pc
+        .borrow_mut()
         .create_data_channel(
             UNRELIABLE_LABEL,
             Some(RTCDataChannelInit {
@@ -323,10 +427,14 @@ async fn run() -> Result<Report> {
     // this function. There is no HTTP signaling endpoint, no SDP parser at an
     // untrusted boundary, and no `a=identity` assertion (out of scope, and a stop
     // condition: it would need a real identity/token).
-    let offer = client.pc.create_offer(None)?;
-    client.pc.set_local_description(Instant::now(), offer)?;
+    let offer = client.pc.borrow_mut().create_offer(None)?;
+    client
+        .pc
+        .borrow_mut()
+        .set_local_description(Instant::now(), offer)?;
     let offer = client
         .pc
+        .borrow()
         .local_description()
         .context("client did not produce a local description")?;
     client.inspect_local_sdp(&offer);
@@ -337,12 +445,17 @@ async fn run() -> Result<Report> {
 
     server
         .pc
+        .borrow_mut()
         .set_remote_description(Instant::now(), offer)
         .context("server rejected the synthetic offer")?;
-    let answer = server.pc.create_answer(None)?;
-    server.pc.set_local_description(Instant::now(), answer)?;
+    let answer = server.pc.borrow_mut().create_answer(None)?;
+    server
+        .pc
+        .borrow_mut()
+        .set_local_description(Instant::now(), answer)?;
     let answer = server
         .pc
+        .borrow()
         .local_description()
         .context("server did not produce a local description")?;
     server.inspect_local_sdp(&answer);
@@ -353,6 +466,7 @@ async fn run() -> Result<Report> {
 
     client
         .pc
+        .borrow_mut()
         .set_remote_description(Instant::now(), answer)
         .context("client rejected the synthetic answer")?;
 
@@ -378,11 +492,41 @@ async fn run() -> Result<Report> {
         reliable: reliable_id,
         unreliable: unreliable_id,
     };
-    drive(&mut client, &mut server, &ids, &mut script).await?;
+    // The driver's channel and the event loop share one reassembler through this handle. The
+    // driver borrows the live channel for its whole transaction and is dropped inside `drive`.
+    let handle = LinkHandle::new()?;
+    let mut link = LiveChannel::new(Rc::clone(&client.pc), ids.reliable, &handle);
+    let SettingsRun {
+        state: driver_state,
+        trace: driver_trace,
+        reply: reply_settings,
+        request_frames,
+        reply_frames,
+        reply_body,
+        timeout_millis: driver_timeout_millis,
+        deadline_millis: driver_deadline_millis,
+        close_calls: driver_close_calls,
+    } = drive(
+        &mut client,
+        &mut server,
+        &ids,
+        &mut script,
+        &mut link,
+        &handle,
+    )
+    .await?;
 
     let sctp = [
-        client.pc.sctp().and_then(|sctp| sctp.max_message_size()),
-        server.pc.sctp().and_then(|sctp| sctp.max_message_size()),
+        client
+            .pc
+            .borrow()
+            .sctp()
+            .and_then(|sctp| sctp.max_message_size()),
+        server
+            .pc
+            .borrow()
+            .sctp()
+            .and_then(|sctp| sctp.max_message_size()),
     ];
     ensure!(
         sctp.iter().all(|size| *size == Some(SCTP_MAX_MESSAGE_SIZE)),
@@ -392,16 +536,26 @@ async fn run() -> Result<Report> {
     let ice_states = [
         client
             .pc
+            .borrow()
             .sctp()
             .map(|sctp| sctp.transport().ice_transport().state()),
         server
             .pc
+            .borrow()
             .sctp()
             .map(|sctp| sctp.transport().ice_transport().state()),
     ];
     let dtls_states = [
-        client.pc.sctp().map(|sctp| sctp.transport().state()),
-        server.pc.sctp().map(|sctp| sctp.transport().state()),
+        client
+            .pc
+            .borrow()
+            .sctp()
+            .map(|sctp| sctp.transport().state()),
+        server
+            .pc
+            .borrow()
+            .sctp()
+            .map(|sctp| sctp.transport().state()),
     ];
     ensure!(
         ice_states
@@ -416,9 +570,10 @@ async fn run() -> Result<Report> {
         "DTLS did not reach Connected on both peers: {dtls_states:?}"
     );
 
-    let request_body = script.request_body.context("request was never received")?;
-    let reply_body = script.reply_body.context("reply was never received")?;
-    let reply_settings = script.reply_settings.context("reply was not decoded")?;
+    let request_body = script
+        .request_body
+        .take()
+        .context("the driver's request never reached the server")?;
 
     ensure!(
         !script.packet_ids.contains(&fixture::PACKET_ID_LOGIN),
@@ -439,16 +594,21 @@ async fn run() -> Result<Report> {
         server_candidates: std::mem::take(&mut server.candidates),
         client_fingerprint: client.has_fingerprint,
         server_fingerprint: server.has_fingerprint,
-        client_channels: std::mem::take(&mut client.opened).into_iter().collect(),
-        server_channels: std::mem::take(&mut server.opened).into_iter().collect(),
+        client_channels: std::mem::take(&mut script.client_channels),
+        server_channels: std::mem::take(&mut script.server_channels),
         sctp_max_message_size: sctp,
         ice_states,
         dtls_states,
-        request_frames: std::mem::take(&mut script.request_frames),
-        reply_frames: std::mem::take(&mut script.reply_frames),
+        request_frames,
+        reply_frames,
         request_body,
         reply_body,
         reply_settings,
+        driver_state,
+        driver_trace,
+        driver_timeout_millis,
+        driver_deadline_millis,
+        driver_close_calls,
         oversized_frames: script.oversized_frames,
         oversized_headers: std::mem::take(&mut script.oversized_headers),
         packet_ids: std::mem::take(&mut script.packet_ids),
@@ -460,42 +620,329 @@ struct Ids {
     unreliable: RTCDataChannelId,
 }
 
-/// The single event loop: drive both peers, then advance the script.
-async fn drive(client: &mut Peer, server: &mut Peer, ids: &Ids, script: &mut Script) -> Result<()> {
+/// What the integrated settings driver did, checked inside [`drive`] and printed by the report.
+struct SettingsRun {
+    state: State,
+    trace: Vec<TraceEvent>,
+    reply: settings::NetworkSettings,
+    request_frames: Vec<Vec<u8>>,
+    reply_frames: Vec<Vec<u8>>,
+    reply_body: Vec<u8>,
+    timeout_millis: u64,
+    deadline_millis: u64,
+    close_calls: usize,
+}
+
+/// The single event loop. Phase A brings both peers up and exercises the fragment path; phase
+/// B hands the reliable channel to the project's settings driver and checks what it left.
+async fn drive(
+    client: &mut Peer,
+    server: &mut Peer,
+    ids: &Ids,
+    script: &mut Script,
+    link: &mut LiveChannel,
+    handle: &LinkHandle,
+) -> Result<SettingsRun> {
     let deadline = Instant::now() + TEST_DEADLINE;
+    let clock = ExchangeClock::new(Instant::now());
     let mut client_buf = vec![0u8; 65_536];
     let mut server_buf = vec![0u8; 65_536];
 
+    // Phase A. The multi-fragment exercise has to run before the hand-over, because the
+    // driver closes the reliable channel when its transaction ends.
     loop {
         pump(client)?;
         pump(server)?;
         if advance(client, server, ids, script)? {
-            return Ok(());
+            break;
         }
         if Instant::now() >= deadline {
             bail!(
-                "deadline reached with state: client={:?} server={:?}",
+                "phase A: deadline reached with state: client={:?} server={:?}",
                 client.state,
                 server.state
             );
         }
+        tick(client, server, deadline, &mut client_buf, &mut server_buf).await?;
+    }
+    println!(
+        "[nethernet-loopback] fragment exercise done; {RELIABLE_LABEL} goes to the settings driver"
+    );
 
-        let wait = next_wait(&mut client.pc, &mut server.pc, deadline);
-        tokio::select! {
-            received = client.socket.recv_from(&mut client_buf) => {
-                let (len, from) = received.context("client socket receive")?;
-                handle_datagram(&mut client.pc, client.local_addr, &client_buf[..len], from)?;
-            }
-            received = server.socket.recv_from(&mut server_buf) => {
-                let (len, from) = received.context("server socket receive")?;
-                handle_datagram(&mut server.pc, server.local_addr, &server_buf[..len], from)?;
-            }
-            _ = tokio::time::sleep(wait) => {
-                let now = Instant::now();
-                client.pc.handle_timeout(now).context("client timeout handling")?;
-                server.pc.handle_timeout(now).context("server timeout handling")?;
+    // Phase B: the driver owns the exchange. Its own deadline is the harness deadline, so a
+    // stalled reply ends as the driver's TimedOut, and its close attempt still runs on that
+    // failure path.
+    let remaining_millis = clock.remaining_millis(deadline);
+    ensure!(
+        remaining_millis > 0,
+        "no time left to start the settings transaction"
+    );
+    let mut driver = Driver::new(
+        &mut *link,
+        &clock,
+        // The driver's fixture envelope profile, bounded by the harness deadline instead of
+        // the driver's own one-second default.
+        Config {
+            timeout_millis: remaining_millis,
+            ..Config::fixture()
+        },
+    );
+    println!(
+        "[nethernet-loopback] settings driver started: fixture envelope profile, deadline {} ms on the driver clock",
+        driver.deadline_millis()
+    );
+
+    let reply = loop {
+        pump(client)?;
+        pump(server)?;
+        take_inbox(server, &mut |label, data| script.server_frame(label, &data))?;
+        take_inbox(client, &mut |label, data| {
+            client_frame(label, &data, handle)
+        })?;
+        if script.request_body.is_some() && !script.reply_sent {
+            send_reply(server, script)?;
+        }
+        match driver.poll() {
+            Ok(Poll::Reply(reply)) => break reply,
+            Ok(Poll::Pending) => {}
+            Err(error) => {
+                println!(
+                    "[nethernet-loopback] settings driver failed: state={:?} error={error} trace={:?}",
+                    driver.state(),
+                    driver.trace()
+                );
+                if let Some(detail) = handle.fault_detail() {
+                    eprintln!("[nethernet-loopback] channel fault: {detail}");
+                }
+                bail!("settings driver: {error}");
             }
         }
+        if Instant::now() >= deadline {
+            bail!("phase B: deadline reached without a reply");
+        }
+        tick(client, server, deadline, &mut client_buf, &mut server_buf).await?;
+    };
+
+    // Read what the driver did while it still owns the channel borrow.
+    let state = driver.state();
+    let trace = driver.trace().to_vec();
+    let deadline_millis = driver.deadline_millis();
+    // A successful exchange closed the channel before returning the reply, so `finish` is an
+    // idempotent no-op and another poll is a state error: no second send, no second close.
+    ensure!(
+        driver.finish().is_ok(),
+        "finish after a reply must be a no-op"
+    );
+    ensure!(driver.finish().is_ok(), "finish must be idempotent");
+    let after_close = driver.poll();
+    drop(driver);
+
+    let close_calls = link.close_calls();
+    ensure!(
+        close_calls == 1,
+        "the driver asked for {close_calls} closes; its contract is exactly one"
+    );
+    let sent = link.sent();
+    let received = handle.received();
+    let completed = handle.completed();
+
+    ensure!(
+        state == State::Closed,
+        "the driver did not report a closed channel: {state:?}"
+    );
+    ensure!(
+        after_close
+            == Err(DriverError::WrongState {
+                state: State::Closed
+            }),
+        "a poll after the reply must be refused in Closed, got {after_close:?}"
+    );
+    ensure!(
+        trace
+            == vec![
+                TraceEvent::RequestSent {
+                    packet_id: settings::PACKET_ID_REQUEST_NETWORK_SETTINGS,
+                    message_len: fixture::request_network_settings().len(),
+                },
+                TraceEvent::ReplyReceived {
+                    packet_id: settings::PACKET_ID_NETWORK_SETTINGS,
+                    message_len: fixture::network_settings_packet().len(),
+                },
+                TraceEvent::Closed,
+            ],
+        "unexpected driver trace: {trace:?}"
+    );
+    ensure!(
+        sent.len() == 1 && sent[0].bytes() == fixture::expected_request_frame(),
+        "the driver's request did not go out as the single expected frame: {:?}",
+        sent.iter().map(Frame::bytes).collect::<Vec<_>>()
+    );
+    ensure!(
+        received.len() == 1 && received[0].bytes() == fixture::expected_reply_frame(),
+        "the driver's channel did not receive the single expected reply frame: {:?}",
+        received.iter().map(Frame::bytes).collect::<Vec<_>>()
+    );
+    ensure!(
+        completed == vec![fixture::network_settings_packet()],
+        "the driver's channel reassembled an unexpected reply: {completed:02x?}"
+    );
+    ensure!(
+        reply == fixture::network_settings(),
+        "the driver decoded different reply fields: {reply:?}"
+    );
+    script
+        .packet_ids
+        .insert(settings::PACKET_ID_NETWORK_SETTINGS);
+    println!(
+        "[nethernet-loopback] driver request frame(s)={:?}",
+        sent.iter()
+            .map(|frame| hex(&frame.bytes()))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "[nethernet-loopback] driver received frame(s)={:?} body={} bytes={}",
+        received
+            .iter()
+            .map(|frame| hex(&frame.bytes()))
+            .collect::<Vec<_>>(),
+        hex(&completed[0]),
+        completed[0].len()
+    );
+
+    // The close the driver requested has to reach the peer, and nothing may close twice.
+    wait_for_close(
+        client,
+        server,
+        ids,
+        deadline,
+        &mut client_buf,
+        &mut server_buf,
+    )
+    .await?;
+
+    Ok(SettingsRun {
+        state,
+        trace,
+        reply,
+        request_frames: sent.iter().map(Frame::bytes).collect(),
+        reply_frames: received.iter().map(Frame::bytes).collect(),
+        reply_body: completed[0].clone(),
+        timeout_millis: remaining_millis,
+        deadline_millis,
+        close_calls,
+    })
+}
+
+/// Wait for one socket datagram, one protocol timeout, or the deadline.
+async fn tick(
+    client: &mut Peer,
+    server: &mut Peer,
+    deadline: Instant,
+    client_buf: &mut [u8],
+    server_buf: &mut [u8],
+) -> Result<()> {
+    let wait = next_wait(&client.pc, &server.pc, deadline);
+    tokio::select! {
+        received = client.socket.recv_from(client_buf) => {
+            let (len, from) = received.context("client socket receive")?;
+            handle_datagram(&client.pc, client.local_addr, &client_buf[..len], from)?;
+        }
+        received = server.socket.recv_from(server_buf) => {
+            let (len, from) = received.context("server socket receive")?;
+            handle_datagram(&server.pc, server.local_addr, &server_buf[..len], from)?;
+        }
+        _ = tokio::time::sleep(wait) => {
+            let now = Instant::now();
+            client
+                .pc
+                .borrow_mut()
+                .handle_timeout(now)
+                .context("client timeout handling")?;
+            server
+                .pc
+                .borrow_mut()
+                .handle_timeout(now)
+                .context("server timeout handling")?;
+        }
+    }
+    Ok(())
+}
+
+/// Pump until the close the driver requested has reached both peers.
+async fn wait_for_close(
+    client: &mut Peer,
+    server: &mut Peer,
+    ids: &Ids,
+    deadline: Instant,
+    client_buf: &mut [u8],
+    server_buf: &mut [u8],
+) -> Result<()> {
+    loop {
+        pump(client)?;
+        pump(server)?;
+        let server_open = server
+            .opened
+            .values()
+            .any(|facts| facts.label == RELIABLE_LABEL);
+        let client_state = client
+            .pc
+            .borrow_mut()
+            .data_channel(ids.reliable)
+            .map(|channel| channel.ready_state());
+        let client_open = client_state == Some(RTCDataChannelState::Open);
+        if !server_open && !client_open {
+            println!(
+                "[nethernet-loopback] close observed by both peers: server reliable channel gone, client state {client_state:?}"
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the driver closed the channel but the close was not observed: server_open={server_open} client_state={client_state:?}"
+            );
+        }
+        tick(client, server, deadline, client_buf, server_buf).await?;
+    }
+}
+
+/// Send the synthetic `NetworkSettings` reply once the driver's request has been decoded.
+fn send_reply(server: &mut Peer, script: &mut Script) -> Result<()> {
+    let reply_channel = server_channel_id(server, RELIABLE_LABEL)?;
+    script.reply_frames = send_frame_message(
+        &server.pc,
+        reply_channel,
+        &fixture::network_settings_packet(),
+        Channel::Reliable,
+        "server reply",
+    )?;
+    ensure!(
+        script.reply_frames.len() == 1
+            && script.reply_frames[0].bytes() == fixture::expected_reply_frame(),
+        "reply did not go out as the single expected fragment-framed message: {:?}",
+        script
+            .reply_frames
+            .iter()
+            .map(|frame| hex(&frame.bytes()))
+            .collect::<Vec<_>>()
+    );
+    script.reply_sent = true;
+    println!(
+        "[nethernet-loopback] sent server->client 1 frame on {RELIABLE_LABEL}: {}",
+        hex(&script.reply_frames[0].bytes())
+    );
+    Ok(())
+}
+
+/// Hand a message the client received to the driver's channel. The only traffic the client
+/// expects here is the driver's reply.
+fn client_frame(label: &str, data: &[u8], handle: &LinkHandle) -> Result<()> {
+    match label {
+        RELIABLE_LABEL => {
+            handle.push_frame(data);
+            Ok(())
+        }
+        UNRELIABLE_LABEL => bail!("client received unexpected traffic on the unreliable channel"),
+        other => bail!("client received a message on unexpected label {other:?}"),
     }
 }
 
@@ -508,6 +955,7 @@ fn pump(peer: &mut Peer) -> Result<()> {
         state,
         ..
     } = peer;
+    let mut pc = pc.borrow_mut();
 
     while let Some(out) = pc.poll_write() {
         let data = out.message;
@@ -555,33 +1003,37 @@ fn pump(peer: &mut Peer) -> Result<()> {
 }
 
 fn handle_datagram(
-    pc: &mut RTCPeerConnection,
+    pc: &RefCell<RTCPeerConnection>,
     local_addr: SocketAddr,
     data: &[u8],
     from: SocketAddr,
 ) -> Result<()> {
-    pc.handle_read(TaggedBytesMut {
-        now: Instant::now(),
-        transport: TransportContext {
-            local_addr,
-            peer_addr: from,
-            ecn: None,
-            transport_protocol: TransportProtocol::UDP,
-        },
-        message: BytesMut::from(data),
-    })
-    .context("ICE/DTLS/SCTP input")
+    pc.borrow_mut()
+        .handle_read(TaggedBytesMut {
+            now: Instant::now(),
+            transport: TransportContext {
+                local_addr,
+                peer_addr: from,
+                ecn: None,
+                transport_protocol: TransportProtocol::UDP,
+            },
+            message: BytesMut::from(data),
+        })
+        .context("ICE/DTLS/SCTP input")
 }
 
 fn next_wait(
-    client: &mut RTCPeerConnection,
-    server: &mut RTCPeerConnection,
+    client: &RefCell<RTCPeerConnection>,
+    server: &RefCell<RTCPeerConnection>,
     deadline: Instant,
 ) -> Duration {
     let mut until = deadline;
-    for timeout in [client.poll_timeout(), server.poll_timeout()]
-        .into_iter()
-        .flatten()
+    for timeout in [
+        client.borrow_mut().poll_timeout(),
+        server.borrow_mut().poll_timeout(),
+    ]
+    .into_iter()
+    .flatten()
     {
         until = until.min(timeout);
     }
@@ -590,7 +1042,8 @@ fn next_wait(
         .max(Duration::from_millis(1))
 }
 
-/// Advance the scripted exchange; returns true when every step has passed.
+/// Phase A: verify the connection and channel shape, then exercise the multi-fragment path and
+/// the unreliable channel. Returns true when every phase-A step has passed.
 fn advance(client: &mut Peer, server: &mut Peer, ids: &Ids, script: &mut Script) -> Result<bool> {
     // 1. Both sides established and both channels open with the expected shape.
     if !script.channels_verified {
@@ -605,189 +1058,72 @@ fn advance(client: &mut Peer, server: &mut Peer, ids: &Ids, script: &mut Script)
         verify_channels(client, UNRELIABLE_LABEL, false, Some(0), "client")?;
         verify_channels(server, RELIABLE_LABEL, true, None, "server")?;
         verify_channels(server, UNRELIABLE_LABEL, false, Some(0), "server")?;
+        script.client_channels = client
+            .opened
+            .iter()
+            .map(|(id, facts)| (*id, facts.clone()))
+            .collect();
+        script.server_channels = server
+            .opened
+            .iter()
+            .map(|(id, facts)| (*id, facts.clone()))
+            .collect();
         script.channels_verified = true;
     }
 
-    // 2. Client sends RequestNetworkSettings on the reliable channel.
-    if !script.request_sent {
-        script.request_frames = send_frame_message(
-            &mut client.pc,
+    // 2. Client exercises the multi-fragment path on the reliable channel and sends one short
+    //    probe on the unreliable channel. Both come before the settings driver, which closes
+    //    the reliable channel when its transaction ends.
+    if !script.oversized_sent {
+        let frames = send_frame_message(
+            &client.pc,
             ids.reliable,
-            &fixture::request_network_settings(),
+            &fixture::oversized_probe(OVERSIZED_BYTES),
             Channel::Reliable,
-            "client request",
+            "client oversized probe",
         )?;
+        script.oversized_headers = frames.iter().map(|frame| frame.header).collect();
+        script.oversized_frames = frames.len();
         ensure!(
-            script.request_frames.len() == 1
-                && script.request_frames[0].bytes() == fixture::expected_request_frame(),
-            "request did not go out as the single expected fragment-framed message: {:?}",
-            script
-                .request_frames
-                .iter()
-                .map(|frame| hex(&frame.bytes()))
-                .collect::<Vec<_>>()
+            script.oversized_headers == [2, 1, 0],
+            "multi-fragment headers are not [2, 1, 0]: {:?}",
+            script.oversized_headers
         );
-        script.request_sent = true;
+        let sizes: Vec<usize> = frames.iter().map(|frame| frame.body.len()).collect();
+        ensure!(
+            sizes
+                == [
+                    FRAME_MAX_BYTES - 1,
+                    FRAME_MAX_BYTES - 1,
+                    OVERSIZED_BYTES - 2 * (FRAME_MAX_BYTES - 1)
+                ],
+            "unexpected fragment sizes: {sizes:?}"
+        );
+        script.oversized_sent = true;
         println!(
-            "[nethernet-loopback] sent client->server 1 frame on {RELIABLE_LABEL}: {}",
-            hex(&script.request_frames[0].bytes())
+            "[nethernet-loopback] sent client->server {}-byte synthetic payload in {} frames, headers {:?}",
+            OVERSIZED_BYTES,
+            frames.len(),
+            script.oversized_headers
         );
+    }
+    if !script.unreliable_sent {
+        send_frame_message(
+            &client.pc,
+            ids.unreliable,
+            &fixture::unreliable_probe(),
+            Channel::Unreliable,
+            "client unreliable probe",
+        )?;
+        script.unreliable_sent = true;
     }
 
     // 3. Server consumes anything it received.
-    take_inbox(server, &mut |label, data| {
-        match label {
-            RELIABLE_LABEL => {
-                let complete = script.server_reliable.push(&data).map_err(reassembler)?;
-                if let Some(message) = complete {
-                    if script.request_body.is_none() {
-                        let (id, payload) = fixture::decode_packet(message)?;
-                        ensure!(
-                            id == settings::PACKET_ID_REQUEST_NETWORK_SETTINGS,
-                            "expected RequestNetworkSettings (193), got id {id}"
-                        );
-                        let request = settings::RequestNetworkSettings::from_payload(payload)?;
-                        request.verify_protocol(fixture::expected_request_version())?;
-                        ensure!(
-                            message == fixture::request_network_settings().as_slice(),
-                            "request bytes differ from the fixture: {}",
-                            hex(message)
-                        );
-                        script.packet_ids.insert(id);
-                        script.request_body = Some(message.to_vec());
-                    } else if !script.oversized_received {
-                        let expected = fixture::oversized_probe(OVERSIZED_BYTES);
-                        ensure!(
-                            message == expected.as_slice(),
-                            "oversized payload did not round-trip byte for byte"
-                        );
-                        script.oversized_received = true;
-                    } else {
-                        bail!("unexpected extra reliable message on the server");
-                    }
-                }
-            }
-            UNRELIABLE_LABEL => {
-                let complete = script.server_unreliable.push(&data).map_err(reassembler)?;
-                if let Some(message) = complete {
-                    ensure!(
-                        message == fixture::unreliable_probe().as_slice(),
-                        "unreliable probe did not arrive intact"
-                    );
-                    script.unreliable_received = true;
-                }
-            }
-            other => bail!("server received a message on unexpected label {other:?}"),
-        }
-        Ok(())
-    })?;
-
-    // 4. Server replies with NetworkSettings on the reliable channel.
-    if script.request_body.is_some() && !script.reply_sent {
-        let reply_channel = server_channel_id(server, RELIABLE_LABEL)?;
-        script.reply_frames = send_frame_message(
-            &mut server.pc,
-            reply_channel,
-            &fixture::network_settings_packet(),
-            Channel::Reliable,
-            "server reply",
-        )?;
-        ensure!(
-            script.reply_frames.len() == 1
-                && script.reply_frames[0].bytes() == fixture::expected_reply_frame(),
-            "reply did not go out as the single expected fragment-framed message: {:?}",
-            script
-                .reply_frames
-                .iter()
-                .map(|frame| hex(&frame.bytes()))
-                .collect::<Vec<_>>()
-        );
-        script.reply_body = Some(fixture::network_settings_packet());
-        script.reply_sent = true;
-        println!(
-            "[nethernet-loopback] sent server->client 1 frame on {RELIABLE_LABEL}: {}",
-            hex(&script.reply_frames[0].bytes())
-        );
-    }
-
-    // 5. Client consumes the reply.
-    take_inbox(client, &mut |label, data| {
-        match label {
-            RELIABLE_LABEL => {
-                let complete = script.client_reliable.push(&data).map_err(reassembler)?;
-                if let Some(message) = complete {
-                    let (id, payload) = fixture::decode_packet(message)?;
-                    ensure!(
-                        id == settings::PACKET_ID_NETWORK_SETTINGS,
-                        "expected NetworkSettings (143), got id {id}"
-                    );
-                    let decoded = settings::NetworkSettings::from_payload(payload)?;
-                    ensure!(
-                        message == fixture::network_settings_packet().as_slice(),
-                        "reply bytes differ from the fixture"
-                    );
-                    ensure!(
-                        decoded == fixture::network_settings(),
-                        "reply fields differ"
-                    );
-                    script.packet_ids.insert(id);
-                    script.reply_settings = Some(decoded);
-                }
-            }
-            UNRELIABLE_LABEL => {
-                bail!("client received unexpected traffic on the unreliable channel")
-            }
-            other => bail!("client received a message on unexpected label {other:?}"),
-        }
-        Ok(())
-    })?;
-
-    // 6. Client exercises the multi-fragment path and the unreliable channel.
-    if script.reply_settings.is_some() {
-        if !script.oversized_sent {
-            let frames = send_frame_message(
-                &mut client.pc,
-                ids.reliable,
-                &fixture::oversized_probe(OVERSIZED_BYTES),
-                Channel::Reliable,
-                "client oversized probe",
-            )?;
-            script.oversized_headers = frames.iter().map(|frame| frame.header).collect();
-            script.oversized_frames = frames.len();
-            ensure!(
-                script.oversized_headers == [2, 1, 0],
-                "multi-fragment headers are not [2, 1, 0]: {:?}",
-                script.oversized_headers
-            );
-            let sizes: Vec<usize> = frames.iter().map(|frame| frame.body.len()).collect();
-            ensure!(
-                sizes
-                    == [
-                        FRAME_MAX_BYTES - 1,
-                        FRAME_MAX_BYTES - 1,
-                        OVERSIZED_BYTES - 2 * (FRAME_MAX_BYTES - 1)
-                    ],
-                "unexpected fragment sizes: {sizes:?}"
-            );
-            script.oversized_sent = true;
-            println!(
-                "[nethernet-loopback] sent client->server {}-byte synthetic payload in {} frames, headers {:?}",
-                OVERSIZED_BYTES,
-                frames.len(),
-                script.oversized_headers
-            );
-        }
-        if !script.unreliable_sent {
-            send_frame_message(
-                &mut client.pc,
-                ids.unreliable,
-                &fixture::unreliable_probe(),
-                Channel::Unreliable,
-                "client unreliable probe",
-            )?;
-            script.unreliable_sent = true;
-        }
-    }
+    take_inbox(server, &mut |label, data| script.server_frame(label, &data))?;
+    ensure!(
+        client.inbox.is_empty(),
+        "the client received traffic before the settings transaction"
+    );
 
     Ok(script.oversized_received && script.unreliable_received)
 }
@@ -811,12 +1147,13 @@ fn new_reassembler(kind: Channel, what: &str) -> Result<Reassembler> {
 
 /// Split a message body into fragments and send each as one SCTP data-channel message.
 fn send_frame_message(
-    pc: &mut RTCPeerConnection,
+    pc: &RefCell<RTCPeerConnection>,
     channel: RTCDataChannelId,
     body: &[u8],
     kind: Channel,
     what: &str,
 ) -> Result<Vec<Frame>> {
+    let mut pc = pc.borrow_mut();
     let frames: Vec<Frame> = fragments(body, kind, FRAME_MAX_BYTES)
         .map_err(|error| {
             anyhow::anyhow!(
@@ -942,6 +1279,7 @@ fn print_report(report: &Report) {
         ("client", &report.client_channels),
         ("server", &report.server_channels),
     ] {
+        // Snapshot from the moment both peers were verified, before the driver's close.
         for (id, facts) in channels {
             println!(
                 "[nethernet-loopback] channel peer={who} id={id} label={} ordered={} max_retransmits={:?} stream_id={:?}",
@@ -954,21 +1292,32 @@ fn print_report(report: &Report) {
         report.ice_states, report.dtls_states, report.sctp_max_message_size
     );
     println!(
-        "[nethernet-loopback] request frames={:?} body={} bytes={}",
+        "[nethernet-loopback] driver state={:?} close_calls={} timeout_ms={} deadline_ms={} trace={:?}",
+        report.driver_state,
+        report.driver_close_calls,
+        report.driver_timeout_millis,
+        report.driver_deadline_millis,
+        report.driver_trace
+    );
+    println!(
+        "[nethernet-loopback] driver request frames={:?}",
         report
             .request_frames
             .iter()
-            .map(|frame| format!("{:02x}", frame.header))
-            .collect::<Vec<_>>(),
+            .map(|frame| hex(frame))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "[nethernet-loopback] server received request body={} bytes={}",
         hex(&report.request_body),
         report.request_body.len()
     );
     println!(
-        "[nethernet-loopback] reply frames={:?} body={} bytes={}",
+        "[nethernet-loopback] driver received reply frames={:?} body={} bytes={}",
         report
             .reply_frames
             .iter()
-            .map(|frame| format!("{:02x}", frame.header))
+            .map(|frame| hex(frame))
             .collect::<Vec<_>>(),
         hex(&report.reply_body),
         report.reply_body.len()
