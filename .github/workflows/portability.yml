@@ -1,0 +1,102 @@
+# Lithicraft portability CI: compile the client and the MCP tool for Linux and
+# Windows, natively, on hosted runners.
+#
+# What this workflow is, exactly:
+#  * Compile-only. Each job runs `cargo check --locked --all-targets` on the
+#    runner's own default target. Nothing is linked, no binary is executed, no
+#    test runs and no frame is rendered. A green run means "this code
+#    type-checks for that platform with the committed lock file". It does not
+#    mean the program starts, finds a display, or draws anything.
+#  * No GPU claim. This workflow does not enumerate adapters or exercise the
+#    runtime backend, whether or not the runner exposes a device. Rendering
+#    and interoperability require separate evidence. Strict linting and tests
+#    remain in ci.yml on macOS.
+#  * Which crates: the client (root) and tools/lithicraft-mcp, the two crates
+#    that pull in wgpu and winit and whose portability is the open question.
+#    tools/lithicraft-mcp-acceptance (CPU-only acceptance tooling driving fake
+#    test doubles) and tools/nethernet-loopback (a separate WebRTC portability
+#    question that needs a peer, not a compiler) are left out on purpose.
+#  * No system packages are installed. `cargo check` never links, and the X11 /
+#    Wayland crates in the graph load their libraries at run time rather than
+#    build time. If a future dependency needs pkg-config or a C toolchain at
+#    build time, this lane fails visibly instead of silently skipping.
+#  * No secrets, no tokens, no network service: `permissions: contents: read`
+#    only, checkout keeps no credentials, the only traffic is fetching the
+#    pinned toolchain and the locked crates from their public sources
+#    (crates.io and static.rust-lang.org).
+#  * Actions are pinned to immutable commit SHAs with the release named in a
+#    comment; only `actions/checkout` is used. The compiler is pinned through
+#    RUSTUP_TOOLCHAIN so these lanes match ci.yml. `rust-version` = "1.88" in
+#    the manifests is the minimum supported floor, not the pinned build.
+#  * Nothing here touches ci.yml or macOS; this file adds no coverage for the
+#    platform the project actually ships on.
+#
+# Status: commands sanity-checked locally on macOS arm64 (rustc 1.99.1) against
+# the x86_64-pc-windows-gnu, x86_64-pc-windows-msvc and x86_64-unknown-linux-gnu
+# targets, which all pass with the current manifests. No hosted run of this
+# workflow has been observed yet. That local cross-check is still not Linux or
+# Windows evidence: cargo check executes build scripts for the host and never
+# links the target.
+
+name: Portability
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portability-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.99.1"
+
+jobs:
+  compile:
+    name: ${{ matrix.crate }} on ${{ matrix.os }} (compile)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # Written out in full rather than derived, so the four jobs are exactly
+      # what they look like: two crates on two pinned OS images.
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            crate: client
+            manifest: Cargo.toml
+          - os: ubuntu-24.04
+            crate: MCP tool
+            manifest: tools/lithicraft-mcp/Cargo.toml
+          - os: windows-2025
+            crate: client
+            manifest: Cargo.toml
+          - os: windows-2025
+            crate: MCP tool
+            manifest: tools/lithicraft-mcp/Cargo.toml
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        # No rustfmt or clippy component: this lane formats and lints nothing.
+        # The `host:` line of `rustc --version --verbose` records the runner's
+        # native triple, which is the target being compiled.
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update
+          rustc --version --verbose
+          cargo --version
+
+      - name: cargo check --locked --all-targets
+        # --all-targets covers lib, bins, examples, tests and benches, so
+        # platform-gated code paths are type-checked even though none of them
+        # run. `--locked` fails the lane instead of re-resolving the graph.
+        run: cargo check --locked --all-targets --manifest-path ${{ matrix.manifest }}
