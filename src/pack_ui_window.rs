@@ -22,12 +22,21 @@
 //! grows past a limit keeps the last image, says so once, and recovers on the
 //! next resize that fits; it never logs one line per resize event. A transient
 //! zero-size resize (the window is minimized or briefly collapsed) is ignored
-//! outright. `Outdated`/`Lost` replays only the last accepted size, never the
-//! current window size.
+//! outright.
+//!
+//! An `Outdated` surface only ever replays the last size `plan` accepted, never
+//! the current window size, and only a bounded number of times before the run
+//! fails. `Lost` is terminal: wgpu 30 answers it when the surface itself cannot
+//! be used again, so reconfigure would fail the same way; the run stops and says
+//! so rather than rebuilding a swapchain that cannot work.
 //!
 //! The starting window must fit both limits; if it does not, the run fails before
 //! configuring the surface and names the limits and the size to pass to
-//! `--size`.
+//! `--size`. The size that was *asked* for is checked too, against the device
+//! that was actually negotiated and not only against the window that opened: a
+//! window manager may clamp an oversized request to the display, and a run that
+//! looked only at the clamped size would report success for a request the
+//! preview cannot honour.
 //!
 //! # Bounds on paint work
 //!
@@ -43,6 +52,10 @@
 //!
 //! A `--frames N` run with no presented frame exits non-zero: a window that is
 //! occluded from the start must not look like a successful preview to a script.
+//! Every attempt that does not end the run asks for the next redraw, so a capped
+//! run reaches its cap and reports even where the compositor never offers a
+//! redraw on its own; the interactive run (`--frames 0`) still draws one frame
+//! per redraw exactly as before.
 
 use std::sync::Arc;
 
@@ -125,6 +138,33 @@ fn check_window_size(width: u32, height: u32, max_side: u32) -> Result<()> {
         start_error((width, height), max_side)
     );
     Ok(())
+}
+
+/// Fails when the window the run was *asked* for cannot be previewed at this
+/// device's limits, even if the window manager clamped it to a size that fits.
+///
+/// `opened` is only used to explain the refusal: the request is the contract, so
+/// a clamped window is never accepted in its place.
+fn check_request(requested: (u32, u32), opened: (u32, u32), max_side: u32) -> Result<()> {
+    ensure!(
+        window_fits(requested.0, requested.1, max_side),
+        "{}",
+        request_error(requested, opened, max_side)
+    );
+    Ok(())
+}
+
+/// The message for a requested window size the preview refuses.
+fn request_error(requested: (u32, u32), opened: (u32, u32), max_side: u32) -> String {
+    let pixels = u64::from(requested.0) * u64::from(requested.1);
+    format!(
+        "the pack preview was asked for a {}x{} window ({} pixels), past the preview's \
+         {MAX_CANVAS_PIXELS} pixel canvas or {max_side} pixel-per-side texture limit; the window \
+         opened at {}x{}, so the run fails here instead of presenting a clamped window as the \
+         requested one; pass --size with a smaller window, or render the same screen offscreen \
+         with examples/pack_ui_preview",
+        requested.0, requested.1, pixels, opened.0, opened.1
+    )
 }
 
 /// Opens a window showing `pack`'s static screen and blocks until it closes (or
@@ -235,6 +275,36 @@ fn zero_frame_failure(max_frames: u32, presented: u32) -> Option<&'static str> {
     }
 }
 
+/// How many `Outdated` replays in a row are allowed without a presented frame or
+/// a new accepted size.
+///
+/// One or two are ordinary (a display change, a moved window); a surface that
+/// keeps answering `Outdated` never becomes presentable by rebuilding it, so the
+/// run fails instead of spinning.
+const MAX_STALE_REPLAYS: u32 = 3;
+
+/// Why an `Outdated` surface cannot be replayed again, if it cannot.
+///
+/// Replaying means reconfiguring the last size `plan` accepted and nothing else,
+/// so a configure at a size the preview refused is a failure of this module's
+/// own invariant rather than something to recover from.
+fn stale_replay_error(configured: (u32, u32), max_side: u32, replays: u32) -> Option<String> {
+    if !window_fits(configured.0, configured.1, max_side) {
+        return Some(format!(
+            "the surface is configured at a refused size {}x{} ({} pixel-per-side limit); \
+             reconfiguring it would leave the preview presenting a size it never accepted",
+            configured.0, configured.1, max_side
+        ));
+    }
+    if replays >= MAX_STALE_REPLAYS {
+        return Some(format!(
+            "the surface reported Outdated {replays} reconfigure(s) in a row without presenting a \
+             frame; rebuilding the swapchain again would not help, so the run stops"
+        ));
+    }
+    None
+}
+
 /// Everything that exists only while the window does.
 struct WindowState {
     window: Arc<Window>,
@@ -257,10 +327,18 @@ struct WindowState {
     paint_refused_at: Option<(u32, u32)>,
     /// Paints and uploads done so far.
     paints: u32,
+    /// Consecutive `Outdated` replays since the last presented frame or accepted
+    /// size, bounded by [`MAX_STALE_REPLAYS`].
+    stale_replays: u32,
 }
 
 impl WindowState {
-    fn new(instance: &wgpu::Instance, window: Arc<Window>, pack: &PackUi) -> Result<Self> {
+    fn new(
+        instance: &wgpu::Instance,
+        window: Arc<Window>,
+        pack: &PackUi,
+        requested: (u32, u32),
+    ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
             .context("creating the window surface")?;
@@ -271,6 +349,11 @@ impl WindowState {
         let format = preferred_format(&capabilities);
         let size = window.inner_size();
         let painted = (size.width.max(1), size.height.max(1));
+        // Gate the request against the device that was actually negotiated
+        // before trusting the size that opened: a window manager may clamp an
+        // oversized request to the display, and such a run would otherwise
+        // present a smaller window as if it were the requested one.
+        check_request(requested, painted, max_side)?;
         // Refuse before the swapchain, the presenter's texture or any upload
         // exists at a size the device would reject or the canvas cannot hold.
         check_window_size(painted.0, painted.1, max_side)?;
@@ -304,6 +387,7 @@ impl WindowState {
             paint_failed: false,
             paint_refused_at: None,
             paints: 1,
+            stale_replays: 0,
         })
     }
 
@@ -368,6 +452,9 @@ impl WindowState {
         self.painted = canvas;
         self.paints += 1;
         self.paint_refused_at = None;
+        // A fresh swapchain at an accepted size is what the replay bound is
+        // counting towards, so it starts over here.
+        self.stale_replays = 0;
         let recovered = self.paint_failed || self.refused;
         self.paint_failed = false;
         self.refused = false;
@@ -386,20 +473,30 @@ impl WindowState {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
                 // `config` is only ever set from a size `plan` accepted, so this
                 // replays a valid size and never adopts a refused window size.
                 let configured = (self.config.width, self.config.height);
-                if !window_fits(configured.0, configured.1, self.max_side) {
-                    return Err(anyhow::anyhow!(
-                        "surface is configured at a refused size {}x{}",
-                        configured.0,
-                        configured.1
-                    ));
+                if let Some(reason) =
+                    stale_replay_error(configured, self.max_side, self.stale_replays)
+                {
+                    return Err(anyhow::anyhow!(reason));
                 }
+                self.stale_replays += 1;
                 self.surface.configure(&self.gpu.device, &self.config);
                 println!("window: surface reconfigured");
                 return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // Not a replay: wgpu 30 answers `Lost` when the surface itself
+                // cannot be used again, so a reconfigure would fail the same
+                // way. This preview only creates a surface with its window, so
+                // there is nothing left to do but report it.
+                return Err(anyhow::anyhow!(
+                    "the window's surface was lost; wgpu 30 cannot reconfigure a lost surface \
+                     (it takes a new surface, which this preview only creates with its window), \
+                     so the run has nothing left to present"
+                ));
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(false);
@@ -422,6 +519,7 @@ impl WindowState {
         self.presenter.draw(&mut encoder, &view);
         self.gpu.queue.submit(Some(encoder.finish()));
         self.gpu.queue.present(frame);
+        self.stale_replays = 0;
         Ok(true)
     }
 }
@@ -500,9 +598,14 @@ impl App {
                 self.failure = Some(message.to_owned());
             }
             event_loop.exit();
-        } else if self.options.max_frames == 0 {
-            state.window.request_redraw();
+            return;
         }
+        // Every attempt that did not end the run asks for the next one. The
+        // interactive run (`--frames 0`) already did this and is unchanged; the
+        // capped run needs it too, or a compositor that never offers a redraw on
+        // its own (an occluded window) would leave it short of its cap instead
+        // of reporting it.
+        state.window.request_redraw();
     }
 }
 
@@ -525,7 +628,12 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        match WindowState::new(&self.instance, window.clone(), &self.pack) {
+        match WindowState::new(
+            &self.instance,
+            window.clone(),
+            &self.pack,
+            self.options.size,
+        ) {
             Ok(state) => {
                 println!(
                     "window: pack preview {}x{} on {} ({:?})",
@@ -574,8 +682,9 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// A `--frames` run drives its own frames from here so it terminates even
-    /// where the compositor never asks for a redraw.
+    /// A `--frames` run also drives frames from here, so it terminates even in
+    /// the moment when no redraw event has been delivered yet; [`App::frame`]
+    /// asking for the next redraw is what gets the loop back here.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_none() {
             // `resumed` either failed and already set `failure`, or never ran:
@@ -907,6 +1016,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A window manager may clamp an oversized `--size` to the display. The run
+    /// has to fail on the request it was given, not present the clamped window
+    /// as if it were that request.
+    #[test]
+    fn a_requested_size_past_the_device_limit_fails_even_once_clamped() {
+        // A device that negotiated only 2048 per side would open this 4000x200
+        // request clamped to 1440x200: the opened window fits, the request does
+        // not, and the run must not claim a 4000-wide preview.
+        let error = check_request((4000, 200), (1440, 200), 2048).expect_err("4000 > 2048");
+        let message = format!("{error:#}");
+        assert!(message.contains("4000x200"), "{message}");
+        assert!(message.contains("1440x200"), "{message}");
+        assert!(message.contains("2048"), "{message}");
+        assert!(message.contains("--size"), "{message}");
+        assert!(message.contains("pack_ui_preview"), "{message}");
+
+        // The same request is fine on a device that negotiated the canvas side.
+        check_request((4000, 200), (1440, 200), MAX_CANVAS_SIDE)
+            .expect("4000 fits a device at the canvas side limit");
+        // The device boundary and one past it.
+        check_request((2048, 200), (1440, 200), 2048).expect("the device boundary fits");
+        check_request((2049, 200), (2049, 200), 2048).expect_err("one past the boundary");
+
+        // The canvas policy applies to the request as well as the device, so an
+        // unclamped oversize request fails even on a huge device.
+        assert!(
+            check_request((MAX_CANVAS_SIDE + 1, 1), (100, 1), u32::MAX).is_err(),
+            "past the canvas side, even with an unlimited device"
+        );
+        assert!(
+            check_request((4096, 2049), (100, 100), u32::MAX).is_err(),
+            "past the canvas pixel budget, even with an unlimited device"
+        );
+        check_request((4096, 2048), (100, 100), u32::MAX).expect("the pixel budget boundary fits");
+        // The default window fits any device this crate will meet.
+        check_request((960, 540), (960, 540), MAX_CANVAS_SIDE).expect("the default request fits");
+        check_request((960, 540), (960, 540), 1024)
+            .expect("the default request fits a 1024 device");
+    }
+
+    /// `Outdated` replays are bounded and only ever at an accepted size; `Lost`
+    /// is terminal and never reaches this decision.
+    #[test]
+    fn outdated_replays_the_last_accepted_size_a_bounded_number_of_times() {
+        let accepted = (960, 540);
+        assert!(stale_replay_error(accepted, MAX_CANVAS_SIDE, 0).is_none());
+        assert!(stale_replay_error(accepted, MAX_CANVAS_SIDE, MAX_STALE_REPLAYS - 1).is_none());
+
+        let message = stale_replay_error(accepted, MAX_CANVAS_SIDE, MAX_STALE_REPLAYS)
+            .expect("the replay bound must be reached");
+        assert!(message.contains("Outdated"), "{message}");
+        assert!(
+            message.contains(&MAX_STALE_REPLAYS.to_string()),
+            "{message}"
+        );
+
+        // A configure at a size the preview never accepted is a failure of this
+        // module's own invariant, not something to replay.
+        let refused = (MAX_CANVAS_SIDE + 1, 1);
+        let message = stale_replay_error(refused, MAX_CANVAS_SIDE, 0)
+            .expect("a refused configured size cannot be replayed");
+        assert!(message.contains("refused"), "{message}");
+        assert!(
+            message.contains(&format!("{}x1", MAX_CANVAS_SIDE + 1)),
+            "{message}"
+        );
+        // Even under the device side limit but past the pixel budget.
+        assert!(stale_replay_error((4096, 2049), MAX_CANVAS_SIDE, 0).is_some());
     }
 
     #[test]
