@@ -2,8 +2,10 @@
 //!
 //! Opt-in through `--menu`, so the existing smoke window keeps its behaviour.
 //! This module is the first client-side presenter: it owns the event loop, the
-//! window and the swapchain, turns winit events into [`InputEvent`]s, and draws
-//! whichever view the menu asked for:
+//! window and the swapchain, turns menu events into [`InputEvent`]s, routes
+//! scene keys to [`lithicraft::offline_motion`], and draws whichever view the
+//! menu asked for. `--window`, `--out`, `--scene`, `--voxel-fixture` and
+//! `--menu --out` keep their previous behaviour.
 //!
 //! * [`View::Menu`] is the painted display list from [`lithicraft::ui::paint`],
 //!   uploaded as a texture by [`crate::menu_renderer`]. The offscreen preview
@@ -12,16 +14,28 @@
 //!   [`Renderer`] as the existing window and PNG paths. It is not a world from
 //!   a server and not a Bedrock session.
 //!
-//! Play enters the scene, Escape (or Back) returns to the menu, and Escape on
-//! the title screen quits. Settings are applied to the things they name: the
-//! field of view becomes the scene camera's vertical FOV and fullscreen asks
-//! the window for borderless fullscreen, so the labels only claim what the
-//! host has actually done. Nothing here opens a socket, reads game assets or
-//! imitates Bedrock JSON UI.
+//! Play enters the scene. There, physical W/A/S/D walk relative to the view and
+//! the arrow keys turn it (left/right yaw, up/down pitch) through the offline
+//! motion model. Escape returns to the menu and releases every held key, and
+//! losing window focus does the same, so a dropped key-up cannot leave the
+//! walker moving. The first time Play is pressed the camera starts at the smoke
+//! camera's eye and direction, so the fixture is framed as it always was;
+//! returning to the menu and playing again resumes the last pose.
+//!
+//! Settings are applied to the things they name: the field of view becomes the
+//! scene camera's vertical FOV and fullscreen asks the window for borderless
+//! fullscreen, so the labels only claim what the host has actually done. The
+//! motion model has no collision, gravity, jumping or game physics behind it,
+//! and the deterministic tests exercise key mapping, pose and camera math — not
+//! the delivery of physical key events by the windowing system.
+//!
+//! Nothing here opens a socket, reads game assets or imitates Bedrock JSON UI.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
+use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -29,6 +43,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use lithicraft::offline_motion::{EYE_HEIGHT, MAX_STEP_SECONDS, Motion, MoveKey};
 use lithicraft::ui::paint;
 use lithicraft::ui::{
     Action, InputEvent, Key as UiKey, Menu, MouseButton as UiMouseButton, Options as UiOptions,
@@ -95,16 +110,105 @@ pub enum Command {
     Quit,
 }
 
-/// The client's own state: the menu, which view is showing, and the preferences
-/// the host has applied.
+/// Keyboard look rate, in radians per second while an arrow key is held.
+pub const KEYBOARD_LOOK_RATE: f32 = 1.8;
+
+/// A physical key the offline scene reacts to.
 ///
-/// Pure state and input routing, no winit and no GPU, so the whole flow is
-/// testable without opening a window.
+/// Movement is W/A/S/D; looking is the arrow keys. The menu keeps its own use
+/// of the arrows, so these actions only apply while [`View::Scene`] is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneKey {
+    Forward,
+    Back,
+    Left,
+    Right,
+    LookLeft,
+    LookRight,
+    LookUp,
+    LookDown,
+}
+
+/// The scene action a winit key means, if the scene routes it.
+///
+/// The mapping reads `logical_key`, so it follows the layout the user's system
+/// reports: the key labelled W walks forward whether or not it sits where a US
+/// keyboard puts it. Unmapped keys are ignored.
+fn scene_key(key: &Key) -> Option<SceneKey> {
+    match key {
+        Key::Character(text) => {
+            let text = text.as_str();
+            if text.eq_ignore_ascii_case("w") {
+                Some(SceneKey::Forward)
+            } else if text.eq_ignore_ascii_case("s") {
+                Some(SceneKey::Back)
+            } else if text.eq_ignore_ascii_case("a") {
+                Some(SceneKey::Left)
+            } else if text.eq_ignore_ascii_case("d") {
+                Some(SceneKey::Right)
+            } else {
+                None
+            }
+        }
+        Key::Named(NamedKey::ArrowLeft) => Some(SceneKey::LookLeft),
+        Key::Named(NamedKey::ArrowRight) => Some(SceneKey::LookRight),
+        Key::Named(NamedKey::ArrowUp) => Some(SceneKey::LookUp),
+        Key::Named(NamedKey::ArrowDown) => Some(SceneKey::LookDown),
+        _ => None,
+    }
+}
+
+/// The walker starts where `Camera::smoke` puts the eye, facing its target, so
+/// entering the scene does not jump the fixture view.
+fn initial_motion() -> Motion {
+    let camera = Camera::smoke();
+    let offset = camera.target - camera.eye;
+    let yaw = (-offset.x).atan2(-offset.z);
+    let pitch = offset.y.atan2(offset.x.hypot(offset.z));
+    let mut motion = Motion::new(camera.eye - Vec3::Y * EYE_HEIGHT)
+        .expect("the smoke camera has a finite eye position");
+    motion
+        .set_view(yaw, pitch)
+        .then_some(motion)
+        .expect("the smoke camera has finite view angles")
+}
+
+/// Arrow-key look state; positive yaw turns left and positive pitch looks up,
+/// matching [`lithicraft::offline_motion::ViewAngles`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct LookKeys {
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+}
+
+impl LookKeys {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Yaw and pitch axes in -1..1, with opposing keys cancelled.
+    fn axes(self) -> (f32, f32) {
+        let axis = |positive: bool, negative: bool| {
+            f32::from(u8::from(positive)) - f32::from(u8::from(negative))
+        };
+        (axis(self.left, self.right), axis(self.up, self.down))
+    }
+}
+
+/// The client's own state: the menu, which view is showing, the preferences the
+/// host has applied, and the offline walker the scene camera follows.
+///
+/// Pure state and input routing, no winit beyond the key mapping and no GPU, so
+/// the whole flow is testable without opening a window.
 #[derive(Clone, Debug)]
 pub struct Client {
     menu: Menu,
     view: View,
     applied: UiOptions,
+    motion: Motion,
+    look: LookKeys,
 }
 
 impl Client {
@@ -114,7 +218,79 @@ impl Client {
             menu: Menu::new(size),
             view: View::Menu,
             applied: UiOptions::default(),
+            motion: initial_motion(),
+            look: LookKeys::default(),
         }
+    }
+
+    /// The offline walker's pose and view; [`Self::camera`] is derived from it.
+    pub fn motion(&self) -> &Motion {
+        &self.motion
+    }
+
+    /// The scene camera: the walker's eye and view direction with the applied
+    /// field of view. Clipping planes are the smoke camera's.
+    pub fn camera(&self) -> Camera {
+        let frame = self.motion().view_frame();
+        Camera {
+            eye: frame.eye,
+            target: frame.target,
+            up: frame.up,
+            fov_y_degrees: f32::from(self.applied().field_of_view),
+            ..Camera::smoke()
+        }
+    }
+
+    /// Routes one physical scene key. Returns whether the scene consumed it;
+    /// keys are ignored outside [`View::Scene`], so the menu keeps its own
+    /// arrow-key navigation and the walker cannot move behind it.
+    pub fn scene_key(&mut self, key: SceneKey, pressed: bool) -> bool {
+        if self.view != View::Scene {
+            return false;
+        }
+        match key {
+            SceneKey::Forward => self.motion.set_held(MoveKey::Forward, pressed),
+            SceneKey::Back => self.motion.set_held(MoveKey::Back, pressed),
+            SceneKey::Left => self.motion.set_held(MoveKey::Left, pressed),
+            SceneKey::Right => self.motion.set_held(MoveKey::Right, pressed),
+            SceneKey::LookLeft => self.look.left = pressed,
+            SceneKey::LookRight => self.look.right = pressed,
+            SceneKey::LookUp => self.look.up = pressed,
+            SceneKey::LookDown => self.look.down = pressed,
+        }
+        true
+    }
+
+    /// Releases every held movement and look key without moving or turning.
+    ///
+    /// Called on focus loss and whenever the scene is left, so a key-up the
+    /// window never saw cannot leave the walker stuck in motion.
+    pub fn clear_held(&mut self) {
+        self.motion.clear_held();
+        self.look.clear();
+    }
+
+    /// Advances the offline walker by `delta_seconds`, bounded by the motion
+    /// model, and reports whether the pose or view changed.
+    ///
+    /// Outside [`View::Scene`], or for a non-finite or negative delta, nothing
+    /// happens and this returns `false`.
+    pub fn advance(&mut self, delta_seconds: f32) -> bool {
+        if self.view != View::Scene || !delta_seconds.is_finite() || delta_seconds < 0.0 {
+            return false;
+        }
+        let delta = delta_seconds.min(MAX_STEP_SECONDS);
+        let (yaw_axis, pitch_axis) = self.look.axes();
+        let view = self.motion.view();
+        let position = self.motion.position();
+        if yaw_axis != 0.0 || pitch_axis != 0.0 {
+            self.motion.look(
+                yaw_axis * KEYBOARD_LOOK_RATE * delta,
+                pitch_axis * KEYBOARD_LOOK_RATE * delta,
+            );
+        }
+        self.motion.step(delta);
+        self.motion.view() != view || self.motion.position() != position
     }
 
     pub fn view(&self) -> View {
@@ -141,6 +317,7 @@ impl Client {
                 } = event
                 {
                     self.view = View::Menu;
+                    self.clear_held();
                 }
                 // Resizes still reach the menu so it comes back laid out for
                 // the window's current size; everything else is inert here.
@@ -162,14 +339,6 @@ impl Client {
                 None => None,
             },
         }
-    }
-}
-
-/// The scene camera for the applied field of view.
-fn scene_camera(options: UiOptions) -> Camera {
-    Camera {
-        fov_y_degrees: f32::from(options.field_of_view),
-        ..Camera::smoke()
     }
 }
 
@@ -220,6 +389,8 @@ struct WindowState {
     /// Size and display list of the image in the menu texture, so a pointer
     /// move that changes nothing costs no paint and no upload.
     painted: Option<((u32, u32), Scene)>,
+    /// When the previous frame advanced the walker; `None` until the first.
+    last_tick: Option<Instant>,
 }
 
 impl WindowState {
@@ -253,7 +424,7 @@ impl WindowState {
         let painted = client.menu().scene();
         let image = paint::render_scene(&painted, config.width, config.height);
         let menu = MenuRenderer::new(&gpu, format, &image);
-        let view_proj = scene_camera(client.applied()).view_proj(aspect(&config));
+        let view_proj = client.camera().view_proj(aspect(&config));
         let scene = Renderer::new(&gpu, format, mesh, view_proj);
 
         let painted_size = (config.width, config.height);
@@ -269,6 +440,7 @@ impl WindowState {
             // `new` painted and uploaded the first image above.
             paints: 1,
             painted: Some((painted_size, painted)),
+            last_tick: None,
         })
     }
 
@@ -307,7 +479,10 @@ impl WindowState {
     }
 
     fn update_scene_camera(&self) {
-        let view_proj = scene_camera(self.client.applied()).view_proj(aspect(&self.config));
+        if self.client.view() != View::Scene {
+            return;
+        }
+        let view_proj = self.client.camera().view_proj(aspect(&self.config));
         self.scene.set_view_proj(&self.gpu.queue, view_proj);
     }
 
@@ -410,9 +585,13 @@ fn route(event_loop: &ActiveEventLoop, state: &mut WindowState, event: InputEven
     if after != before {
         state.window.set_title(view_title(after));
         match after {
-            View::Scene => println!(
-                "scene: local synthetic scene; drawn from built-in geometry, no network session"
-            ),
+            View::Scene => {
+                println!(
+                    "scene: local synthetic scene; W/A/S/D walk, arrow keys look, \
+                     Escape returns to the menu. No network session, no collision."
+                );
+                state.update_scene_camera();
+            }
             View::Menu => println!("menu: offline title screen"),
         }
     }
@@ -438,6 +617,19 @@ impl App<'_> {
             return;
         }
         self.ticks += 1;
+
+        // Advance the offline walker from held keys and the real elapsed time.
+        // The motion model bounds the delta, so a stalled frame cannot move the
+        // camera by more than `MAX_STEP_SECONDS` worth of walking or turning.
+        let now = Instant::now();
+        let delta = state
+            .last_tick
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        state.last_tick = Some(now);
+        if state.client.advance(delta) {
+            state.update_scene_camera();
+        }
+
         match state.draw() {
             Ok(true) => self.presented += 1,
             Ok(false) => {}
@@ -544,11 +736,26 @@ impl ApplicationHandler for App<'_> {
             }
             WindowEvent::RedrawRequested => self.frame(event_loop),
             WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
+                // While the scene is showing, physical movement and look keys
+                // belong to the walker; the menu never sees them. Escape still
+                // goes through the menu routing below so it backs out.
+                if state.client.view() == View::Scene
+                    && let Some(key) = scene_key(&event.logical_key)
+                {
+                    state.client.scene_key(key, pressed);
+                    state.window.request_redraw();
+                    return;
+                }
                 let Some(key) = menu_key(&event.logical_key) else {
                     return;
                 };
-                let pressed = event.state == ElementState::Pressed;
                 route(event_loop, state, InputEvent::Key { key, pressed });
+            }
+            WindowEvent::Focused(false) => {
+                // Key-up can be lost when the window loses focus; release every
+                // held key so the walker does not keep moving.
+                state.client.clear_held();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let point = position.to_logical::<f32>(scale);
@@ -626,6 +833,13 @@ mod tests {
 
     fn press(client: &mut Client, key: UiKey) -> Option<Command> {
         client.handle(InputEvent::Key { key, pressed: true })
+    }
+
+    fn entering_scene() -> Client {
+        let mut client = client();
+        assert_eq!(press(&mut client, UiKey::Enter), None);
+        assert_eq!(client.view(), View::Scene);
+        client
     }
 
     #[test]
@@ -781,15 +995,214 @@ mod tests {
     }
 
     #[test]
-    fn the_camera_uses_the_applied_field_of_view() {
-        let camera = scene_camera(UiOptions::default());
+    fn the_camera_starts_at_the_smoke_view_and_uses_the_applied_field_of_view() {
+        let mut client = client();
+        let camera = client.camera();
         assert_eq!(camera.fov_y_degrees, 70.0);
-        let camera = scene_camera(UiOptions {
-            fullscreen: false,
-            field_of_view: 110,
-        });
-        assert_eq!(camera.fov_y_degrees, 110.0);
-        assert_eq!(camera.eye, Camera::smoke().eye);
+        assert!((camera.eye - Camera::smoke().eye).length() <= 1.0e-5);
+        let smoke = Camera::smoke();
+        let smoke_direction = (smoke.target - smoke.eye).normalize();
+        assert!((camera.target - camera.eye - smoke_direction).length() <= 1.0e-5);
+        assert_eq!(camera.up, Vec3::Y);
+
+        // The field of view comes from the settings the host applied through
+        // the same menu flow the window uses, and leaves the pose alone.
+        press(&mut client, UiKey::Down);
+        press(&mut client, UiKey::Enter);
+        press(&mut client, UiKey::Down);
+        press(&mut client, UiKey::Right);
+        assert_eq!(client.camera().fov_y_degrees, 80.0);
+        assert!((client.camera().eye - Camera::smoke().eye).length() <= 1.0e-5);
+    }
+
+    #[test]
+    fn wasd_walks_and_arrows_look_only_while_playing() {
+        assert_eq!(
+            scene_key(&Key::Character("w".into())),
+            Some(SceneKey::Forward)
+        );
+        assert_eq!(
+            scene_key(&Key::Character("W".into())),
+            Some(SceneKey::Forward)
+        );
+        assert_eq!(scene_key(&Key::Character("a".into())), Some(SceneKey::Left));
+        assert_eq!(scene_key(&Key::Character("s".into())), Some(SceneKey::Back));
+        assert_eq!(
+            scene_key(&Key::Character("d".into())),
+            Some(SceneKey::Right)
+        );
+        assert_eq!(
+            scene_key(&Key::Named(NamedKey::ArrowLeft)),
+            Some(SceneKey::LookLeft)
+        );
+        assert_eq!(
+            scene_key(&Key::Named(NamedKey::ArrowRight)),
+            Some(SceneKey::LookRight)
+        );
+        assert_eq!(
+            scene_key(&Key::Named(NamedKey::ArrowUp)),
+            Some(SceneKey::LookUp)
+        );
+        assert_eq!(
+            scene_key(&Key::Named(NamedKey::ArrowDown)),
+            Some(SceneKey::LookDown)
+        );
+        assert_eq!(scene_key(&Key::Character("q".into())), None);
+        assert_eq!(scene_key(&Key::Named(NamedKey::Enter)), None);
+        assert_eq!(scene_key(&Key::Named(NamedKey::Escape)), None);
+
+        // The menu keeps the arrows to itself: scene keys are inert there.
+        let mut client = client();
+        assert!(!client.scene_key(SceneKey::Forward, true));
+        assert!(!client.scene_key(SceneKey::LookLeft, true));
+        assert!(client.motion().intent().is_idle());
+        assert_eq!(press(&mut client, UiKey::Enter), None);
+
+        // Once playing, presses and releases are tracked.
+        assert!(client.scene_key(SceneKey::Forward, true));
+        assert!(client.motion().is_held(MoveKey::Forward));
+        assert!(client.scene_key(SceneKey::Forward, false));
+        assert!(!client.motion().is_held(MoveKey::Forward));
+    }
+
+    #[test]
+    fn walking_moves_the_camera_forward_at_the_walk_speed() {
+        let mut client = entering_scene();
+        let before = client.camera();
+        let flat = client.motion().view().flat_forward();
+        assert!(client.scene_key(SceneKey::Forward, true));
+        assert!(client.advance(0.1));
+        let after = client.camera();
+
+        let moved = after.eye - before.eye;
+        assert!((moved - flat * (lithicraft::offline_motion::WALK_SPEED * 0.1)).length() <= 1.0e-4);
+        assert!(moved.y.abs() <= 1.0e-6, "walking stays horizontal");
+        assert_eq!(after.fov_y_degrees, before.fov_y_degrees);
+        let direction = |camera: Camera| (camera.target - camera.eye).normalize();
+        assert!((direction(after) - direction(before)).length() <= 1.0e-5);
+    }
+
+    #[test]
+    fn arrow_keys_turn_the_camera_and_clamp_the_pitch() {
+        let mut client = entering_scene();
+        let start = client.motion().view();
+        assert!(client.scene_key(SceneKey::LookLeft, true));
+        assert!(client.advance(0.1));
+        let turned = client.motion().view();
+        assert!((turned.yaw() - start.yaw() - KEYBOARD_LOOK_RATE * 0.1).abs() <= 1.0e-5);
+        assert_eq!(turned.pitch(), start.pitch());
+        assert!(client.scene_key(SceneKey::LookLeft, false));
+
+        // Opposing look keys cancel instead of doubling the rate.
+        let yaw = client.motion().view().yaw();
+        assert!(client.scene_key(SceneKey::LookLeft, true));
+        assert!(client.scene_key(SceneKey::LookRight, true));
+        assert!(!client.advance(0.1));
+        assert_eq!(client.motion().view().yaw(), yaw);
+        client.clear_held();
+
+        // Holding up long enough reaches the clamp; the camera stays defined.
+        assert!(client.scene_key(SceneKey::LookUp, true));
+        for _ in 0..8 {
+            client.advance(MAX_STEP_SECONDS);
+        }
+        assert_eq!(
+            client.motion().view().pitch(),
+            lithicraft::offline_motion::PITCH_LIMIT
+        );
+        let camera = client.camera();
+        assert!((camera.target - camera.eye).length() > 0.99);
+    }
+
+    #[test]
+    fn advance_bounds_the_delta_and_rejects_bad_ones() {
+        let mut client = entering_scene();
+        assert!(client.scene_key(SceneKey::Forward, true));
+        let start = client.camera().eye;
+        assert!(client.advance(10.0));
+        let moved = (client.camera().eye - start).length();
+        assert!(
+            (moved - lithicraft::offline_motion::WALK_SPEED * MAX_STEP_SECONDS).abs() <= 1.0e-4,
+            "a huge delta moves at most one bounded step, got {moved}"
+        );
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            assert!(!client.advance(bad));
+        }
+
+        // Time does not advance the walker outside the scene.
+        assert_eq!(press(&mut client, UiKey::Escape), None);
+        assert_eq!(client.view(), View::Menu);
+        assert!(!client.advance(0.1));
+    }
+
+    #[test]
+    fn losing_focus_or_leaving_the_scene_releases_held_keys() {
+        let mut client = entering_scene();
+        client.scene_key(SceneKey::Forward, true);
+        client.scene_key(SceneKey::LookLeft, true);
+        assert!(client.advance(0.1));
+        let pose = client.motion().position();
+        let view = client.motion().view();
+
+        // Focus loss: movement and look stop, pose and view stay put.
+        client.clear_held();
+        assert!(!client.motion().is_held(MoveKey::Forward));
+        assert!(!client.advance(0.5));
+        assert_eq!(client.motion().position(), pose);
+        assert_eq!(client.motion().view(), view);
+
+        // Escape leaves the scene and clears as well; re-entering is still.
+        client.scene_key(SceneKey::Forward, true);
+        assert_eq!(press(&mut client, UiKey::Escape), None);
+        assert_eq!(client.view(), View::Menu);
+        assert!(!client.motion().is_held(MoveKey::Forward));
+        assert_eq!(press(&mut client, UiKey::Enter), None);
+        assert_eq!(client.view(), View::Scene);
+        assert!(!client.advance(0.5));
+        assert_eq!(client.motion().position(), pose);
+    }
+
+    /// Offscreen Metal evidence that walking changes the rendered fixture.
+    ///
+    /// Ignored by default because it needs a GPU adapter. It drives the same
+    /// [`Client`] and camera the window uses; it is evidence that the pose
+    /// reaches pixels, not evidence that a physical key reached the window.
+    /// Run with `cargo test --offline --bin lithicraft -- --ignored`.
+    #[test]
+    #[ignore = "needs a Metal device; run explicitly with --ignored"]
+    fn metal_walking_changes_the_rendered_fixture() -> Result<()> {
+        let instance = render::create_instance();
+        let gpu = pollster::block_on(Gpu::init(&instance, None))?;
+        let scene = crate::scene::Scene::default_smoke();
+        let mesh = Mesh::from_scene(&scene);
+        let mut client = entering_scene();
+        let (width, height) = (960u32, 540u32);
+        let aspect = width as f32 / height as f32;
+        let mut renderer = Renderer::new(
+            &gpu,
+            render::COLOR_FORMAT,
+            &mesh,
+            client.camera().view_proj(aspect),
+        );
+        let before = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        client.scene_key(SceneKey::Forward, true);
+        assert!(client.advance(MAX_STEP_SECONDS));
+        client.scene_key(SceneKey::Forward, false);
+        renderer.set_view_proj(&gpu.queue, client.camera().view_proj(aspect));
+        let after = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        let changed = before
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after.rgba.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("metal: {changed} pixels changed after one bounded walk step");
+        assert!(changed > 10_000, "walking should move the fixture image");
+        Ok(())
     }
 
     #[test]
