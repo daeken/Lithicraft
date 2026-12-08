@@ -23,15 +23,22 @@
 //! window focus does the same, so a dropped key-up cannot leave the walker
 //! moving; pressing Play again resumes the last pose.
 //!
+//! Gravity is part of the fixture too: a walker whose feet lose their slab
+//! falls, accelerating up to a bounded speed and sweeping down in steps that
+//! cannot pass through a slab, and lands on the next drawn slab top below.
+//! Support comes only from the drawn slabs — the collision grid starts at the
+//! lowest slab's bottom — so walking off the outermost edge leaves nothing to
+//! stand on. Rather than invent an invisible floor, that fall continues below
+//! the grid and the fixture resets the walker to the spawn pose at an explicit
+//! documented depth ([`FALL_RESET_DEPTH`]). There is no jump and no step-up yet.
+//!
 //! Settings are applied to the things they name: the field of view becomes the
 //! scene camera's vertical FOV and fullscreen asks the window for borderless
 //! fullscreen, so the labels only claim what the host has actually done. The
-//! collision slice is horizontal only: no gravity, jumping, step-up or floor, so
-//! the walker keeps one height and can walk off a slab edge into the empty space
-//! around the fixture. The marker is drawn but deliberately not solid, and cells
-//! outside the grid are air. The deterministic tests exercise key mapping, pose,
-//! collision and camera math — not the delivery of physical key events by the
-//! windowing system.
+//! marker is drawn but deliberately not solid, and cells outside the grid are
+//! air. The deterministic tests exercise key mapping, pose, collision, falls and
+//! camera math — not the delivery of physical key events by the windowing
+//! system.
 //!
 //! Nothing here opens a socket, reads game assets or imitates Bedrock JSON UI.
 
@@ -48,8 +55,9 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use lithicraft::offline_collision::{
-    CellGrid, DEFAULT_HALF_WIDTH, DEFAULT_HEIGHT, PlayerBox, fits, walk,
+    CellGrid, DEFAULT_HALF_WIDTH, DEFAULT_HEIGHT, PlayerBox, WalkOutcome, fits, walk,
 };
+use lithicraft::offline_grounding::{MAX_SWEEP_DISTANCE, VerticalOutcome, grounded, sweep};
 use lithicraft::offline_motion::{MAX_STEP_SECONDS, Motion, MoveKey, WALK_SPEED};
 use lithicraft::ui::paint;
 use lithicraft::ui::{
@@ -170,6 +178,35 @@ fn scene_key(key: &Key) -> Option<SceneKey> {
 /// How far beyond the player's half width the spawn stands from the slab edge
 /// it uses as a corner, so the whole player box rests on the slab.
 pub const SPAWN_CLEARANCE: f32 = 0.2;
+/// Downward acceleration of the offline Play fixture, in world units per second
+/// squared.
+///
+/// This is the fixture's own number, picked so a one-slab drop reads clearly at
+/// the bounded frame time. It is not a claim about Bedrock gravity.
+pub const GRAVITY: f32 = 24.0;
+
+/// Fastest downward speed the offline Play fixture allows, in world units per
+/// second.
+///
+/// The bound is what keeps a fall inside one sweep: [`MAX_FALL_SPEED`] times
+/// [`MAX_STEP_SECONDS`] is exactly [`MAX_SWEEP_DISTANCE`], so even a stalled
+/// frame asks for at most one bounded vertical step and cannot step over a slab.
+pub const MAX_FALL_SPEED: f32 = 4.0;
+
+/// How far below the lowest drawn slab a fall may go before the fixture puts the
+/// walker back at the spawn pose.
+///
+/// The fixture ends at its slabs: cells outside the collision grid are air, so
+/// a walker that steps off the outermost edge has nothing to land on. This is
+/// the explicit replacement for an invisible floor, and it is a reset rather
+/// than collision — see [`Client::reset_if_below_the_world`].
+pub const FALL_RESET_DEPTH: f32 = 4.0;
+
+// One frame of falling must always fit inside one vertical sweep, so the
+// sweep's own clipping can never silently shorten a fall.
+const _: () =
+    assert!(MAX_FALL_SPEED > 0.0 && MAX_FALL_SPEED * MAX_STEP_SECONDS <= MAX_SWEEP_DISTANCE);
+const _: () = assert!(GRAVITY > 0.0 && FALL_RESET_DEPTH > 0.0);
 
 /// The collision world behind the offline Play scene, plus where the player
 /// starts in it.
@@ -179,19 +216,28 @@ pub const SPAWN_CLEARANCE: f32 = 0.2;
 /// whole world cell. Every fixture slab is axis-aligned with whole-number
 /// corners, which is what makes that derivation exact; a slab that does not fit
 /// the lattice is an error instead of a quietly wrong world.
+///
+/// The grid covers every drawn slab's full body, including the part below
+/// `y = 0`, so a slab top is a face you can stand on because the slab is under
+/// it — not because the fixture invented a floor. World height is offset from
+/// grid row 0 by [`PlayWorld::origin_y`]; use the provided translation helpers
+/// instead of indexing the grid with world coordinates.
 #[derive(Clone, Debug)]
 pub struct PlayWorld {
     grid: CellGrid,
+    /// World Y of grid row 0: the lowest drawn slab's bottom.
+    origin_y: f32,
     spawn: Motion,
 }
 
 impl PlayWorld {
     /// Builds the collision grid and the spawn pose for `scene`.
     ///
-    /// Only the lattice cells a slab actually fills are solid. Cells below
-    /// `y = 0` are outside the grid, and the grid has no floor of its own: the
-    /// walk is horizontal, so the slab tops are where the player stands, not
-    /// what holds them up.
+    /// Only the lattice cells a slab actually fills are solid, and the grid
+    /// starts at the lowest slab's bottom, so every drawn slab body is present.
+    /// There is no floor of the fixture's own: the lowest slab's top is a
+    /// surface because that slab is there, and the space past the outermost
+    /// edge is air.
     pub fn from_scene(scene: &WorldScene) -> Result<Self> {
         ensure!(
             !scene.slabs.is_empty(),
@@ -199,6 +245,8 @@ impl PlayWorld {
         );
 
         let mut dims = [0usize; 3];
+        let mut origin_y = f32::INFINITY;
+        let mut highest = f32::NEG_INFINITY;
         for slab in &scene.slabs {
             let corners = [
                 slab.min_xz[0],
@@ -217,8 +265,8 @@ impl PlayWorld {
                 slab.max_xz
             );
             ensure!(
-                slab.min_xz[0] >= 0.0 && slab.min_xz[1] >= 0.0 && slab.top_y >= 0.0,
-                "slab at {:?}..{:?} starts below the collision grid, which covers y >= 0 only",
+                slab.min_xz[0] >= 0.0 && slab.min_xz[1] >= 0.0,
+                "slab at {:?}..{:?} starts outside the collision grid, which covers x, z >= 0",
                 slab.min_xz,
                 slab.max_xz
             );
@@ -231,9 +279,15 @@ impl PlayWorld {
                 slab.max_xz
             );
             dims[0] = dims[0].max(slab.max_xz[0] as usize);
-            dims[1] = dims[1].max(slab.top_y as usize);
             dims[2] = dims[2].max(slab.max_xz[1] as usize);
+            origin_y = origin_y.min(slab.bottom_y);
+            highest = highest.max(slab.top_y);
         }
+        ensure!(
+            highest > origin_y,
+            "the play scene has no slab volume to collide with"
+        );
+        dims[1] = (highest - origin_y) as usize;
 
         let mut grid = CellGrid::new(dims).with_context(|| {
             format!("the scene needs a {dims:?} collision grid, which is out of bounds")
@@ -241,10 +295,12 @@ impl PlayWorld {
         for slab in &scene.slabs {
             let (x0, x1) = (slab.min_xz[0] as usize, slab.max_xz[0] as usize);
             let (z0, z1) = (slab.min_xz[1] as usize, slab.max_xz[1] as usize);
-            // A slab bottom below the grid is clamped to it: those cells are not
-            // reachable by a walker at this height, and `CellGrid` has no
-            // negative indices.
-            let (y0, y1) = (slab.bottom_y.max(0.0) as usize, slab.top_y as usize);
+            // The grid starts at the lowest slab bottom, so every slab body maps
+            // to whole rows and nothing below it exists to stand on.
+            let (y0, y1) = (
+                (slab.bottom_y - origin_y) as usize,
+                (slab.top_y - origin_y) as usize,
+            );
             for y in y0..y1 {
                 for z in z0..z1 {
                     for x in x0..x1 {
@@ -257,13 +313,79 @@ impl PlayWorld {
             }
         }
 
-        let spawn = spawn_motion(scene, &grid)?;
-        Ok(Self { grid, spawn })
+        let world = Self {
+            grid,
+            origin_y,
+            spawn: spawn_motion(scene)?,
+        };
+        let feet = world.spawn.position();
+        ensure!(
+            world.fits_at(feet),
+            "the spawn pose {feet:?} overlaps a solid cell"
+        );
+        ensure!(
+            world.grounded_at(feet),
+            "the spawn pose {feet:?} is not standing on a drawn slab"
+        );
+        Ok(world)
     }
 
-    /// The grid a walk is resolved against.
+    /// The collision grid, in grid space: world Y is offset by
+    /// [`PlayWorld::origin_y`].
+    ///
+    /// The client only reaches the grid through the translated helpers above,
+    /// so this accessor exists for the geometry tests that pin what is solid.
+    #[cfg(test)]
     pub fn grid(&self) -> &CellGrid {
         &self.grid
+    }
+
+    /// The lowest drawn slab's bottom, which is world Y of grid row 0.
+    pub fn origin_y(&self) -> f32 {
+        self.origin_y
+    }
+
+    /// A world-space pose in the grid's own coordinates.
+    pub fn to_grid(&self, point: Vec3) -> Vec3 {
+        grid_point(point, self.origin_y())
+    }
+
+    /// A grid-space point in world coordinates.
+    pub fn to_world(&self, point: Vec3) -> Vec3 {
+        world_point(point, self.origin_y())
+    }
+
+    /// Whether the default player box at world `foot` overlaps a solid cell.
+    pub fn fits_at(&self, foot: Vec3) -> bool {
+        fits(&self.grid, self.to_grid(foot), PlayerBox::DEFAULT)
+    }
+
+    /// Whether the default player box at world `foot` is standing on a slab.
+    pub fn grounded_at(&self, foot: Vec3) -> bool {
+        grounded(&self.grid, self.to_grid(foot), PlayerBox::DEFAULT)
+    }
+
+    /// Walks `foot` horizontally by `delta` in world space.
+    pub fn walk_from(&self, foot: Vec3, delta: Vec3) -> Option<WalkOutcome> {
+        let outcome = walk(&self.grid, self.to_grid(foot), delta)?;
+        Some(WalkOutcome {
+            position: self.to_world(outcome.position),
+            ..outcome
+        })
+    }
+
+    /// Sweeps `foot` vertically by `distance` in world space.
+    pub fn sweep_from(&self, foot: Vec3, distance: f32) -> Option<VerticalOutcome> {
+        let outcome = sweep(&self.grid, self.to_grid(foot), distance)?;
+        Some(VerticalOutcome {
+            position: self.to_world(outcome.position),
+            ..outcome
+        })
+    }
+
+    /// The world height below which a fall is out of the fixture.
+    pub fn fall_reset_y(&self) -> f32 {
+        self.origin_y - FALL_RESET_DEPTH
     }
 
     /// The pose Play starts from; the client clones it, so re-entering the
@@ -271,6 +393,16 @@ impl PlayWorld {
     pub fn spawn(&self) -> &Motion {
         &self.spawn
     }
+}
+
+/// `point` translated from world Y into the grid's rows.
+fn grid_point(point: Vec3, origin_y: f32) -> Vec3 {
+    Vec3::new(point.x, point.y - origin_y, point.z)
+}
+
+/// `point` translated from the grid's rows into world Y.
+fn world_point(point: Vec3, origin_y: f32) -> Vec3 {
+    Vec3::new(point.x, point.y + origin_y, point.z)
 }
 
 /// Whether `value` is a finite whole number, so it names a cell boundary.
@@ -282,9 +414,9 @@ fn is_whole(value: f32) -> bool {
 /// farthest from the marker, turned toward the middle of the marker.
 ///
 /// The farthest corner is what keeps the spawn clear of a marker standing on
-/// that same slab. The pose has to be legal — [`fits`] — because the walk model
-/// cannot leave a pose that starts inside a solid cell.
-fn spawn_motion(scene: &WorldScene, grid: &CellGrid) -> Result<Motion> {
+/// that same slab. The pose is only a candidate: [`PlayWorld::from_scene`]
+/// checks that it is legal and supported once the whole world exists.
+fn spawn_motion(scene: &WorldScene) -> Result<Motion> {
     let lowest = scene
         .slabs
         .iter()
@@ -321,10 +453,6 @@ fn spawn_motion(scene: &WorldScene, grid: &CellGrid) -> Result<Motion> {
     }
 
     let feet = Vec3::new(corner[0], lowest.top_y, corner[1]);
-    ensure!(
-        fits(grid, feet, PlayerBox::DEFAULT),
-        "the spawn pose at {feet:?} overlaps a solid cell"
-    );
     ensure!(
         !marker_overlaps_player(&scene.marker, feet),
         "the spawn pose at {feet:?} stands inside the marker"
@@ -403,6 +531,8 @@ pub struct Client {
     world: PlayWorld,
     motion: Motion,
     look: LookKeys,
+    /// Downward speed gravity has built up; zero while standing on a slab.
+    fall_speed: f32,
 }
 
 impl Client {
@@ -417,6 +547,7 @@ impl Client {
             world,
             motion,
             look: LookKeys::default(),
+            fall_speed: 0.0,
         }
     }
 
@@ -467,14 +598,22 @@ impl Client {
         self.look.clear();
     }
 
+    /// The downward speed gravity has built up, in world units per second.
+    ///
+    /// Zero whenever the walker is standing on a slab; [`MAX_FALL_SPEED`] at
+    /// most, so the next frame's fall always fits one sweep.
+    pub fn fall_speed(&self) -> f32 {
+        self.fall_speed
+    }
+
     /// Advances the offline walker by `delta_seconds`, bounded by the motion
     /// model, and reports whether the pose or view changed.
     ///
-    /// Look happens first, then the walk is resolved against the scene's
-    /// collision grid: a blocked axis leaves the player resting against the face
-    /// that stopped it, and the feet keep their height. Outside [`View::Scene`],
-    /// or for a non-finite or negative delta, nothing happens and this returns
-    /// `false`.
+    /// Look happens first, the walk is resolved against the scene's collision
+    /// grid — a blocked axis leaves the player resting against the face that
+    /// stopped it — and then gravity acts on the resulting footprint. Outside
+    /// [`View::Scene`], or for a non-finite or negative delta, nothing happens
+    /// and this returns `false`.
     pub fn advance(&mut self, delta_seconds: f32) -> bool {
         if self.view != View::Scene || !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return false;
@@ -491,15 +630,67 @@ impl Client {
         }
         let direction = self.motion.intent().world_direction(self.motion.view());
         if direction != Vec3::ZERO
-            && let Some(outcome) = walk(
-                self.world.grid(),
-                position,
-                direction * (WALK_SPEED * delta),
-            )
+            && let Some(outcome) = self
+                .world
+                .walk_from(position, direction * (WALK_SPEED * delta))
         {
             self.motion.set_position(outcome.position);
         }
+        self.settle(delta);
         self.motion.view() != view || self.motion.position() != position
+    }
+
+    /// Applies one bounded step of gravity, or keeps the walker standing.
+    ///
+    /// A supported pose does not fall at all, which is what makes standing on a
+    /// slab exact instead of a slow sink. Otherwise the fall speed accelerates
+    /// by [`GRAVITY`] up to [`MAX_FALL_SPEED`] and the box is swept down through
+    /// the collision grid; a blocked sweep lands the feet flush on the face that
+    /// stopped them and drops the speed back to zero. One step can never fall
+    /// further than [`MAX_SWEEP_DISTANCE`], so a stalled frame cannot pass
+    /// through a slab.
+    fn settle(&mut self, delta: f32) {
+        if !self.world.grounded_at(self.motion.position()) {
+            self.fall_speed = (self.fall_speed + GRAVITY * delta).min(MAX_FALL_SPEED);
+            debug_assert!((0.0..=MAX_FALL_SPEED).contains(&self.fall_speed()));
+            let distance = -self.fall_speed * delta;
+            if let Some(outcome) = self.world.sweep_from(self.motion.position(), distance) {
+                debug_assert!(
+                    !outcome.clipped,
+                    "MAX_FALL_SPEED * MAX_STEP_SECONDS must fit one sweep"
+                );
+                self.motion.set_position(outcome.position);
+            }
+        }
+        // Nothing is falling once the feet rest on a slab. A sweep that lands
+        // exactly flush is not a blocked sweep, so ask again after the move.
+        if self.world.grounded_at(self.motion.position()) {
+            self.fall_speed = 0.0;
+        }
+        self.reset_if_below_the_world();
+    }
+
+    /// Puts the walker back at the spawn pose when it has fallen out of the
+    /// fixture.
+    ///
+    /// The fixture ends at its slabs: cells outside the collision grid are air,
+    /// so a walk off the outermost edge has nothing anywhere below it. Instead
+    /// of catching the player on an invisible floor, the fall is allowed to
+    /// continue to [`PlayWorld::fall_reset_y`] and the pose is then reset to the
+    /// spawn. This is a reset, not collision: the position jumps to the spawn,
+    /// the spawn view angles return, and the fall speed goes to zero. Held keys
+    /// stay held, because they are input, not world state.
+    fn reset_if_below_the_world(&mut self) {
+        if self.motion.position().y >= self.world.fall_reset_y() {
+            return;
+        }
+        let spawn = self.world.spawn();
+        self.motion.set_position(spawn.position());
+        debug_assert!(
+            self.motion
+                .set_view(spawn.view().yaw(), spawn.view().pitch())
+        );
+        self.fall_speed = 0.0;
     }
 
     pub fn view(&self) -> View {
@@ -810,11 +1001,16 @@ fn route(event_loop: &ActiveEventLoop, state: &mut WindowState, event: InputEven
     let after = state.client.view();
     if after != before {
         state.window.set_title(view_title(after));
+        // A view change is a transition: the next frame must not inherit the
+        // time since the last one, or entering or resuming Play could apply a
+        // stale delta — a bounded step, but a step the player never asked for.
+        state.last_tick = None;
         match after {
             View::Scene => {
                 println!(
                     "scene: local synthetic scene; W/A/S/D walk against the scene's own \
-                     slabs, arrow keys look, Escape returns to the menu. "
+                     slabs, arrow keys look, and a walk off the edge falls and lands on \
+                     the slab below when there is one. Escape returns to the menu. "
                 );
                 state.update_scene_camera();
             }
@@ -979,11 +1175,17 @@ impl ApplicationHandler for App<'_> {
                 };
                 route(event_loop, state, InputEvent::Key { key, pressed });
             }
-            WindowEvent::Focused(false) => {
-                // Key-up can be lost when the window loses focus; release every
-                // held key so the walker does not keep moving.
-                state.modifiers = ModifiersState::empty();
-                state.client.clear_held();
+            WindowEvent::Focused(focused) => {
+                if !focused {
+                    // Key-up can be lost when the window loses focus; release
+                    // every held key so the walker does not keep moving.
+                    state.modifiers = ModifiersState::empty();
+                    state.client.clear_held();
+                }
+                // Time the window did not animate must not be replayed on the
+                // first frame after the change: gravity would apply a step the
+                // player did not see coming.
+                state.last_tick = None;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let point = position.to_logical::<f32>(scale);
@@ -1338,29 +1540,42 @@ mod tests {
     fn the_collision_grid_is_the_drawn_slab_geometry() {
         let world = world();
         let grid = world.grid();
-        assert_eq!(grid.dims(), [32, 4, 32]);
-        assert_eq!(grid.solid_count(), 1792, "16 * 16 * (2 + 1 + 4) cells");
+        // Grid row 0 is the lowest drawn slab's bottom, so the walker stands on
+        // real cells instead of on an invisible floor at y = 0.
+        assert_eq!(world.to_grid(Vec3::ZERO).y, 2.0, "grid row 0 is y = -2");
+        assert_eq!(grid.dims(), [32, 6, 32]);
+        assert_eq!(grid.solid_count(), 3840, "16 * 16 * (2 + 4 + 3 + 6) cells");
 
-        // The tallest slab fills four cells, the terraces fill fewer, and the
-        // lowest slab's top is at y = 0 so it contributes no cell at all.
-        assert!(grid.is_solid([16, 0, 0]) && grid.is_solid([16, 1, 0]));
-        assert!(!grid.is_solid([16, 2, 0]));
-        assert!(grid.is_solid([0, 0, 16]) && !grid.is_solid([0, 1, 16]));
-        assert!(grid.is_solid([24, 3, 24]));
-        assert!(!grid.is_solid([0, 0, 0]));
+        // Every slab body is present: the lowest slab's two rows below its top,
+        // and the taller slabs' rows up to their own tops.
+        assert!(grid.is_solid([0, 0, 0]) && grid.is_solid([0, 1, 0]));
+        assert!(
+            !grid.is_solid([0, 2, 0]),
+            "the y = 0 top is a face, not a cell"
+        );
+        assert!(grid.is_solid([16, 2, 0]) && grid.is_solid([16, 3, 0]));
+        assert!(
+            !grid.is_solid([16, 4, 0]),
+            "the y = 2 terrace top is a face"
+        );
+        assert!(grid.is_solid([24, 5, 24]));
+        assert!(!grid.is_solid([24, 6, 24]), "the tallest slab top is y = 4");
 
         // Every solid cell lies under the top of a slab drawn over it, so the
         // grid cannot grow a wall the picture does not show.
         let scene = WorldScene::default_smoke();
+        let origin_y = world.origin_y();
         for y in 0..grid.dims()[1] {
             for z in 0..grid.dims()[2] {
                 for x in 0..grid.dims()[0] {
                     if !grid.is_solid([x, y, z]) {
                         continue;
                     }
+                    let world_y = y as f32 + origin_y;
                     let covering = scene.slabs.iter().any(|slab| {
                         slab.contains_xz(x as f32 + 0.5, z as f32 + 0.5)
-                            && slab.top_y >= y as f32 + 1.0
+                            && slab.top_y >= world_y + 1.0
+                            && slab.bottom_y <= world_y
                     });
                     assert!(
                         covering,
@@ -1377,34 +1592,50 @@ mod tests {
 
     #[test]
     fn the_marker_is_decorative_and_never_part_of_the_collision_grid() {
-        for scene in [
-            WorldScene::default_smoke(),
-            WorldScene::moved_marker_fixture(),
+        // `inside` says whether part of the marker lies within the grid at all;
+        // the default marker floats entirely above it, while the moved marker
+        // stands on the lowest slab.
+        for (scene, touches_grid) in [
+            (WorldScene::default_smoke(), false),
+            (WorldScene::moved_marker_fixture(), true),
         ] {
             let world = PlayWorld::from_scene(&scene).expect("the fixture is playable");
             let grid = world.grid();
             let (min, max) = (scene.marker.min(), scene.marker.max());
-            let mut cells = 0;
-            for y in (min[1].floor() as i32).max(0)..=max[1].floor() as i32 {
-                for z in (min[2].floor() as i32).max(0)..=max[2].floor() as i32 {
-                    for x in (min[0].floor() as i32).max(0)..=max[0].floor() as i32 {
+            let mut inside = 0;
+            for y in min[1].floor() as i32..=max[1].floor() as i32 {
+                let row = world.to_grid(Vec3::new(0.0, y as f32, 0.0)).y;
+                if row < 0.0 {
+                    continue;
+                }
+                let row = row as usize;
+                if row >= grid.dims()[1] {
+                    continue;
+                }
+                for z in min[2].floor() as i32..=max[2].floor() as i32 {
+                    for x in min[0].floor() as i32..=max[0].floor() as i32 {
                         let corner = [x as f32, y as f32, z as f32];
-                        let inside = (0..3)
+                        let overlaps = (0..3)
                             .all(|axis| corner[axis] + 1.0 > min[axis] && corner[axis] < max[axis]);
-                        if !inside {
+                        if !overlaps || x < 0 || z < 0 {
                             continue;
                         }
-                        cells += 1;
+                        let (x, z) = (x as usize, z as usize);
+                        if x >= grid.dims()[0] || z >= grid.dims()[2] {
+                            continue;
+                        }
+                        inside += 1;
                         assert!(
-                            !grid.is_solid([x as usize, y as usize, z as usize]),
+                            !grid.is_solid([x, row, z]),
                             "the marker is drawn, not solid, but cell ({x}, {y}, {z}) is"
                         );
                     }
                 }
             }
-            assert!(
-                cells > 0,
-                "the marker must overlap a cell for this check to mean anything"
+            assert_eq!(
+                inside > 0,
+                touches_grid,
+                "the marker must actually cross the grid for this check to mean anything"
             );
         }
     }
@@ -1428,8 +1659,12 @@ mod tests {
                 .fold(f32::INFINITY, f32::min);
             assert_eq!(feet.y, lowest, "the feet stand on the lowest slab top");
             assert!(
-                fits(world.grid(), feet, PlayerBox::DEFAULT),
+                world.fits_at(feet),
                 "the spawn must be a pose the walk can start from"
+            );
+            assert!(
+                world.grounded_at(feet),
+                "the spawn must be held up by the slab it stands on"
             );
             assert!(!marker_overlaps_player(&scene.marker, feet));
 
@@ -1522,6 +1757,199 @@ mod tests {
             "the free axis must keep moving: {slid:?}"
         );
         assert!(slid.x <= 15.7 + 1.0e-3, "never inside the slab: {slid:?}");
+    }
+
+    #[test]
+    fn the_spawn_is_supported_and_gravity_leaves_a_grounded_walker_alone() {
+        let world = world();
+        let spawn = world.spawn().position();
+        assert!(world.fits_at(spawn), "the spawn pose is legal");
+        assert!(
+            world.grounded_at(spawn),
+            "the lowest slab holds the spawn up; there is no floor under it"
+        );
+
+        let mut client = entering_scene();
+        for step in 0..12 {
+            assert!(
+                !client.advance(MAX_STEP_SECONDS),
+                "step {step}: a supported walker must not move on its own"
+            );
+            assert_eq!(client.motion().position(), spawn);
+            assert_eq!(client.fall_speed(), 0.0);
+        }
+    }
+
+    #[test]
+    fn there_is_no_jump_key_yet_and_walking_stays_on_the_slab() {
+        // Space is a menu key; the scene does not map it at all yet.
+        assert_eq!(scene_key(&Key::Named(NamedKey::Space)), None);
+
+        let mut client = entering_scene();
+        let start = client.motion().position();
+        assert!(client.scene_key(SceneKey::Forward, true));
+        for _ in 0..4 {
+            client.advance(MAX_STEP_SECONDS);
+            assert_eq!(
+                client.motion().position().y,
+                start.y,
+                "walking the lowest slab neither sinks nor lifts the feet"
+            );
+            assert_eq!(client.fall_speed(), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_walk_off_the_terrace_falls_and_lands_on_the_slab_below() {
+        let mut client = entering_scene();
+        // Stand on the tallest slab (top y = 4) near its -Z edge and face -Z.
+        assert!(client.motion.set_position(Vec3::new(24.0, 4.0, 17.0)));
+        assert!(client.motion.set_view(0.0, 0.0));
+        assert!(client.world.fits_at(client.motion.position()));
+
+        assert!(client.scene_key(SceneKey::Forward, true));
+        assert!(client.advance(MAX_STEP_SECONDS));
+        // The box still straddles the tall slab, so it is still standing on it.
+        let straddling = client.motion().position();
+        assert_eq!(straddling.y, 4.0);
+        assert_eq!(client.fall_speed(), 0.0);
+        assert!(client.world.grounded_at(straddling));
+
+        assert!(client.advance(MAX_STEP_SECONDS));
+        let falling = client.motion().position();
+        assert!(falling.y < 4.0, "the walk over the edge starts the fall");
+        assert!(
+            falling.y >= 4.0 - MAX_SWEEP_DISTANCE,
+            "one frame falls at most one bounded sweep: {falling:?}"
+        );
+        assert!(client.fall_speed() > 0.0);
+        assert!(!client.world.grounded_at(falling));
+        client.scene_key(SceneKey::Forward, false);
+
+        // The y = 2 terrace is the next surface down, and it holds.
+        let mut steps = 0;
+        loop {
+            assert!(
+                steps < 8,
+                "the walker never landed: {:?}",
+                client.motion().position()
+            );
+            if client.world.grounded_at(client.motion().position()) {
+                break;
+            }
+            assert!(client.advance(MAX_STEP_SECONDS));
+            let feet = client.motion().position();
+            assert!(feet.y >= 2.0 - 1.0e-4, "fell through the terrace: {feet:?}");
+            steps += 1;
+        }
+        let landed = client.motion().position();
+        assert!(
+            (landed.y - 2.0).abs() <= 1.0e-4,
+            "lands on the y = 2 terrace: {landed:?}"
+        );
+        assert_eq!(client.fall_speed(), 0.0);
+    }
+
+    #[test]
+    fn a_walk_off_the_fixture_edge_falls_and_resets_to_the_spawn() {
+        let mut client = entering_scene();
+        let spawn = client.motion().position();
+        let spawn_view = client.motion().view();
+        let reset_y = world().fall_reset_y();
+        assert_eq!(reset_y, world().origin_y() - FALL_RESET_DEPTH);
+        assert!(
+            reset_y < world().origin_y(),
+            "the reset depth is below the lowest drawn slab"
+        );
+
+        // +yaw looks toward -X, where the lowest slab's edge is the world edge.
+        assert!(client.motion.set_view(std::f32::consts::FRAC_PI_2, 0.0));
+        assert!(client.scene_key(SceneKey::Forward, true));
+        assert!(client.advance(MAX_STEP_SECONDS));
+        client.scene_key(SceneKey::Forward, false);
+
+        let off = client.motion().position();
+        assert!(
+            off.x < 0.0,
+            "one bounded step walks the box off the world: {off:?}"
+        );
+        assert!(
+            off.y < spawn.y,
+            "nothing holds the walker up out there: {off:?}"
+        );
+        assert!(client.fall_speed() > 0.0);
+
+        let mut feet = off;
+        let mut reset = false;
+        for step in 0..12 {
+            client.advance(MAX_STEP_SECONDS);
+            let next = client.motion().position();
+            if next == spawn {
+                reset = true;
+                break;
+            }
+            assert!(
+                feet.y - next.y <= MAX_SWEEP_DISTANCE,
+                "step {step}: one frame falls at most one bounded sweep: {feet:?} -> {next:?}"
+            );
+            assert!(
+                next.y >= reset_y,
+                "step {step}: fell past the documented reset depth: {next:?}"
+            );
+            feet = next;
+        }
+        assert!(reset, "a walker below the fixture comes back to the spawn");
+        assert_eq!(client.motion().view(), spawn_view);
+        assert_eq!(client.fall_speed(), 0.0);
+    }
+
+    #[test]
+    fn a_stalled_frame_cannot_fall_through_a_slab() {
+        let mut client = entering_scene();
+        // Airborne just above the y = 2 terrace, then a huge frame time.
+        assert!(client.motion.set_position(Vec3::new(24.0, 2.9, 8.0)));
+        assert!(!client.world.grounded_at(client.motion().position()));
+        assert!(client.advance(30.0));
+        let feet = client.motion().position();
+        assert!(
+            (feet.y - 2.0).abs() <= 1.0e-4,
+            "a stalled frame still stops on the terrace: {feet:?}"
+        );
+        assert!(client.world.grounded_at(feet));
+        assert_eq!(client.fall_speed(), 0.0);
+    }
+
+    #[test]
+    fn a_fall_survives_focus_loss_and_is_frozen_by_escape() {
+        let mut client = entering_scene();
+        // Airborne over the y = 1 terrace, beside the tallest slab.
+        assert!(client.motion.set_position(Vec3::new(15.0, 4.0, 17.0)));
+        assert!(!client.world.grounded_at(client.motion().position()));
+        assert!(client.advance(MAX_STEP_SECONDS));
+        let falling = client.motion().position();
+        assert!((falling.y - 3.0).abs() <= 1.0e-4, "{falling:?}");
+
+        // Focus loss releases keys and nothing else: the fall keeps going.
+        client.clear_held();
+        assert_eq!(client.motion().position(), falling);
+        assert!(client.advance(MAX_STEP_SECONDS));
+        let lower = client.motion().position();
+        assert!((lower.y - 2.0).abs() <= 1.0e-4, "{lower:?}");
+
+        // Escape leaves the scene, and time does not advance in the menu.
+        assert_eq!(press(&mut client, UiKey::Escape), None);
+        assert_eq!(client.view(), View::Menu);
+        assert!(!client.advance(MAX_STEP_SECONDS));
+        assert_eq!(client.motion().position(), lower);
+
+        // Play resumes the same fall onto the terrace at y = 1.
+        assert_eq!(press(&mut client, UiKey::Enter), None);
+        assert_eq!(client.view(), View::Scene);
+        assert!(client.advance(MAX_STEP_SECONDS));
+        let landed = client.motion().position();
+        assert!((landed.y - 1.0).abs() <= 1.0e-4, "{landed:?}");
+        assert!(client.world.grounded_at(landed));
+        assert_eq!(client.fall_speed(), 0.0);
     }
 
     #[test]
