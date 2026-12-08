@@ -3,11 +3,11 @@ An open-source Minecraft: Bedrock Edition client replacement in Rust and wgpu, t
 
 See the [parity roadmap](ROADMAP.md) and the [first compatibility milestone proposal](MILESTONE-1.md) for what we’re targeting and how we’ll test it. Compatibility has not yet been demonstrated.
 
-## Metal render smoke test
+## Offscreen render smoke test
 
 On macOS arm64, run `cargo run --locked`. This draws a synthetic scene, checks for the magenta marker, and saves `target/lithicraft-smoke.png`. Run `cargo run --locked -- --window` to view the same scene on a desktop. The smoke test uses no Minecraft assets or server data; it does not connect to a server.
 
-The client selects Metal on macOS, Direct3D 12 on Windows, and Vulkan on Linux. The offscreen smoke test has passed on Apple M4 Metal and on [Linux with Mesa lavapipe software Vulkan](https://github.com/daeken/Lithicraft/actions/runs/47999699384). The Linux result does not verify hardware acceleration or desktop presentation. Windows D3D12 has been compile-checked but has not rendered a frame yet. Set `LITHICRAFT_REQUIRE_GPU=1` to make the offscreen marker test fail rather than skip if no adapter is available.
+Offscreen rendering is verified on Apple M4 Metal, [Linux x64 with Mesa lavapipe software Vulkan](https://github.com/daeken/Lithicraft/actions/runs/47999699384), and [Windows Server 2025 x64 with Direct3D 12 WARP](https://github.com/daeken/Lithicraft/actions/runs/48002232179). The hosted Linux and Windows runs verify software rendering only, not hardware acceleration or desktop presentation. Set `LITHICRAFT_REQUIRE_GPU=1` to make the offscreen marker test fail rather than skip if no adapter is available.
 
 ## Try the client offline
 
