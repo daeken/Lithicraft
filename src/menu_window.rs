@@ -48,6 +48,15 @@
 //! the slab it left. Holding Space does not hop again, pressing it in the air
 //! does nothing, and there is no step-up, so a hop cannot mount a higher slab.
 //!
+//! Play can also highlight what the camera is looking at. With
+//! `LITHICRAFT_SELECTION=1`, the viewport-centre ray picks the first slab cell
+//! it enters within [`SELECTION_REACH`] world units and the entering face is
+//! drawn as a depth-tested quad, so a cell hidden behind a slab is not
+//! highlighted. The ray leaves the eye along the view's forward axis, which is
+//! the centre pixel at every field of view and aspect ratio. The marker is drawn
+//! but not solid, so it can never be selected, and a miss draws the plain scene
+//! exactly as before. Nothing is edited, broken or placed.
+//!
 //! Settings are applied to the things they name: the field of view becomes the
 //! scene camera's vertical FOV and fullscreen asks the window for borderless
 //! fullscreen, so the labels only claim what the host has actually done. The
@@ -82,9 +91,10 @@ use lithicraft::ui::{
 };
 
 use crate::menu_renderer::MenuRenderer;
-use crate::mesh::Mesh;
+use crate::mesh::{FaceDir, Mesh, VoxelFace};
 use crate::render::{self, Camera, Gpu, Renderer};
 use crate::scene::{Marker, Scene as WorldScene};
+use crate::voxel_pick::{Ray, SolidVoxels, pick};
 
 /// Options for the menu window.
 #[derive(Clone, Debug)]
@@ -93,6 +103,9 @@ pub struct Options {
     pub size: (u32, u32),
     /// Exit after this many presented frames; `0` keeps the window open.
     pub max_frames: u32,
+    /// Highlight the slab cell the viewport-centre ray selects while playing.
+    /// Off by default, so every existing `--menu` run keeps the plain scene.
+    pub select: bool,
 }
 
 impl Default for Options {
@@ -101,8 +114,24 @@ impl Default for Options {
             title: view_title(View::Menu).to_string(),
             size: (960, 540),
             max_frames: 0,
+            select: selection_opt_in(),
         }
     }
+}
+
+/// Whether `LITHICRAFT_SELECTION` asks for the Play selection highlight.
+///
+/// Off unless the variable is exactly `1` or `true`, so the existing `--menu`
+/// smoke run, its frame count and its output are unchanged by default. This is
+/// a fixture switch, like `LITHICRAFT_REQUIRE_GPU`, not a Bedrock setting, and
+/// it only changes what the local synthetic scene draws.
+fn selection_opt_in() -> bool {
+    selection_opt_in_from(std::env::var("LITHICRAFT_SELECTION").ok().as_deref())
+}
+
+/// The decision [`selection_opt_in`] makes for one variable value.
+fn selection_opt_in_from(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true"))
 }
 
 /// Opens a window showing the offline menu and blocks the calling thread until
@@ -248,6 +277,28 @@ pub const JUMP_SPEED: f32 = 4.0;
 /// the explicit replacement for an invisible floor, and it is a reset rather
 /// than collision — see [`Client::reset_if_below_the_world`].
 pub const FALL_RESET_DEPTH: f32 = 4.0;
+
+/// How far, in world units, the Play selection ray reaches from the eye.
+///
+/// Chosen for this slice; it is not a claim about Bedrock's reach or its
+/// interaction range. The picker's range is inclusive, so a face exactly this
+/// far away is still selected.
+pub const SELECTION_REACH: f32 = 6.0;
+
+/// Linear RGBA colour of the selection highlight.
+///
+/// A yellow no slab top or marker in the synthetic scene uses, so the highlight
+/// can be found in a rendered frame without mistaking scene geometry for it.
+pub const SELECTION_COLOR: [f32; 4] = [1.0, 0.86, 0.12, 1.0];
+
+/// How far outside the selected face the highlight quad sits, in world units.
+///
+/// Enough to win the depth test against the slab's own coplanar face without
+/// reading as a gap from the distances Play is viewed at.
+pub const SELECTION_OFFSET: f32 = 0.02;
+
+const _: () = assert!(SELECTION_REACH > 0.0 && SELECTION_REACH <= 1024.0);
+const _: () = assert!(SELECTION_OFFSET > 0.0 && SELECTION_OFFSET < 0.25);
 
 // One frame of falling must always fit inside one vertical sweep, so the
 // sweep's own clipping can never silently shorten a fall.
@@ -437,11 +488,82 @@ impl PlayWorld {
         self.origin_y - FALL_RESET_DEPTH
     }
 
+    /// The first slab cell a ray from `eye` along `direction` enters within
+    /// `reach` world units.
+    ///
+    /// The ray is shifted into the grid's own rows first, so [`Self::origin_y`]
+    /// never leaks into the pick. Only cells a drawn slab fills are solid, which
+    /// is the same grid the walk collides against, so the decorative marker can
+    /// never be selected. A ray whose origin is already inside a solid cell has
+    /// no entering face to highlight and selects nothing, and so does a
+    /// non-finite or zero-length ray: this returns `None` rather than guessing.
+    pub fn selection(&self, eye: Vec3, direction: Vec3, reach: f32) -> Option<Selection> {
+        let ray = Ray::new(self.to_grid(eye).to_array(), direction.to_array(), reach).ok()?;
+        let hit = pick(&GridVoxels(&self.grid), &ray)?;
+        Some(Selection {
+            cell: hit.cell,
+            face: hit.face?,
+            distance: hit.distance,
+        })
+    }
+
     /// The pose Play starts from; the client clones it, so re-entering the
     /// scene resumes wherever the player left off.
     pub fn spawn(&self) -> &Motion {
         &self.spawn
     }
+}
+
+/// One cell the Play selection ray enters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Selection {
+    /// Cell in [`PlayWorld`]'s grid coordinates; world Y is these rows plus
+    /// [`PlayWorld::origin_y`].
+    pub cell: [i32; 3],
+    /// The face the ray crossed into the cell through.
+    pub face: FaceDir,
+    /// Distance from the eye to that face, in world units.
+    pub distance: f32,
+}
+
+/// A [`CellGrid`] seen through the picker's read-only cell test.
+///
+/// Negative cells and cells outside the grid are air, exactly as they are for
+/// collision, so the pick and the walk agree about where the world ends.
+struct GridVoxels<'a>(&'a CellGrid);
+
+impl SolidVoxels for GridVoxels<'_> {
+    fn is_solid(&self, cell: [i32; 3]) -> bool {
+        if cell.iter().any(|&value| value < 0) {
+            return false;
+        }
+        self.0
+            .is_solid([cell[0] as usize, cell[1] as usize, cell[2] as usize])
+    }
+}
+
+/// The entering-face quad of `selection`, in world space.
+///
+/// The quad is the same one the offscreen selection preview draws: the selected
+/// cell's face, pushed [`SELECTION_OFFSET`] outward along its own normal so it
+/// wins the depth test against the coplanar slab face, and translated by
+/// [`PlayWorld::origin_y`] into the scene's world height. It carries the
+/// selection colour and the renderer's own per-vertex shading, so it is drawn by
+/// the same depth-tested pass as the slabs.
+fn highlight_mesh(world: &PlayWorld, selection: Selection) -> Mesh {
+    let mut mesh = Mesh::from_voxel_faces(&[VoxelFace {
+        cell: selection.cell,
+        dir: selection.face,
+        color: SELECTION_COLOR,
+    }]);
+    let [dx, dy, dz] = selection.face.step();
+    let offset = [dx as f32, dy as f32, dz as f32].map(|value| value * SELECTION_OFFSET);
+    for vertex in &mut mesh.vertices {
+        vertex.position[0] += offset[0];
+        vertex.position[1] += world.origin_y() + offset[1];
+        vertex.position[2] += offset[2];
+    }
+    mesh
 }
 
 /// `point` translated from world Y into the grid's rows.
@@ -630,6 +752,26 @@ impl Client {
             fov_y_degrees: f32::from(self.applied().field_of_view),
             ..Camera::smoke()
         }
+    }
+
+    /// The collision world behind the scene. Read-only: the selection only ever
+    /// reads it, and a caller must not grow, shrink or edit the play area
+    /// through it.
+    pub fn world(&self) -> &PlayWorld {
+        &self.world
+    }
+
+    /// What the viewport-centre ray selects, within [`SELECTION_REACH`] world
+    /// units, or `None` when it reaches no slab cell.
+    ///
+    /// The centre pixel is the view's forward axis whatever the field of view
+    /// or aspect ratio, so this is [`Motion::forward`] from the eye and is the
+    /// same cell on every window size. It is also the ray the walk collides
+    /// along, because both read the same grid.
+    pub fn selection(&self) -> Option<Selection> {
+        let frame = self.motion.view_frame();
+        self.world
+            .selection(frame.eye, frame.target - frame.eye, SELECTION_REACH)
     }
 
     /// Routes one physical scene key. Returns whether the scene consumed it;
@@ -1018,6 +1160,13 @@ struct WindowState {
     client: Client,
     menu: MenuRenderer,
     scene: Renderer,
+    /// The unhighlighted fixture mesh, restored when the selection goes away.
+    base_mesh: Mesh,
+    /// The selection the scene mesh currently draws, if any; `None` means the
+    /// plain fixture is uploaded. Only a change here triggers a mesh upload.
+    selection: Option<Selection>,
+    /// Whether the Play selection highlight is enabled for this window.
+    select_enabled: bool,
     /// Whether borderless fullscreen is currently requested.
     fullscreen: bool,
     /// Menu images painted and uploaded so far.
@@ -1036,6 +1185,7 @@ impl WindowState {
         window: Arc<Window>,
         scene_data: &WorldScene,
         mesh: &Mesh,
+        select: bool,
     ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
@@ -1081,6 +1231,9 @@ impl WindowState {
             client,
             menu,
             scene,
+            base_mesh: mesh.clone(),
+            selection: None,
+            select_enabled: select,
             fullscreen: false,
             // `new` painted and uploaded the first image above.
             paints: 1,
@@ -1130,6 +1283,42 @@ impl WindowState {
         }
         let view_proj = self.client.camera().view_proj(aspect(&self.config));
         self.scene.set_view_proj(&self.gpu.queue, view_proj);
+    }
+
+    /// Shows the viewport-centre selection highlight, or the plain fixture when
+    /// nothing is selected or the feature is off.
+    ///
+    /// Call once per frame after the walker moved. The pick itself is cheap, but
+    /// the mesh upload only happens when the selected cell or face actually
+    /// changed, so standing still re-uploads nothing and a miss keeps the plain
+    /// mesh, which is exactly what the scene drew before this feature existed.
+    fn update_selection(&mut self) {
+        let wanted = if self.select_enabled && self.client.view() == View::Scene {
+            self.client.selection()
+        } else {
+            None
+        };
+        self.show_selection(wanted);
+    }
+
+    /// Uploads the mesh for `selection` when it differs from what is drawn.
+    fn show_selection(&mut self, selection: Option<Selection>) {
+        if selection == self.selection {
+            return;
+        }
+        self.selection = selection;
+        let mesh = match selection {
+            Some(selection) => highlight_mesh(self.client.world(), selection),
+            None => self.base_mesh.clone(),
+        };
+        self.scene.set_mesh(&self.gpu, &mesh);
+        match selection {
+            Some(selection) => println!(
+                "selection: cell {:?} face {:?} at {:.3} blocks",
+                selection.cell, selection.face, selection.distance
+            ),
+            None => println!("selection: none within {SELECTION_REACH} blocks of the eye"),
+        }
     }
 
     /// Apply the preferences the menu just changed.
@@ -1245,7 +1434,15 @@ fn route(event_loop: &ActiveEventLoop, state: &mut WindowState, event: InputEven
                      walk off the edge falls and lands on the slab below when there is \
                      one. Escape returns to the menu. "
                 );
+                if state.select_enabled {
+                    println!(
+                        "selection: LITHICRAFT_SELECTION=1; the viewport-centre ray \
+                         highlights the slab cell it enters within {SELECTION_REACH} \
+                         blocks. Nothing is edited, broken or placed."
+                    );
+                }
                 state.update_scene_camera();
+                state.update_selection();
             }
             View::Menu => println!("menu: offline title screen"),
         }
@@ -1284,6 +1481,7 @@ impl App<'_> {
         if state.client.advance(delta) {
             state.update_scene_camera();
         }
+        state.update_selection();
 
         match state.draw() {
             Ok(true) => self.presented += 1,
@@ -1338,7 +1536,14 @@ impl ApplicationHandler for App<'_> {
                 return;
             }
         };
-        match WindowState::new(&self.instance, window.clone(), self.scene, self.mesh) {
+        let select = self.options.select;
+        match WindowState::new(
+            &self.instance,
+            window.clone(),
+            self.scene,
+            self.mesh,
+            select,
+        ) {
             Ok(state) => {
                 let (image_width, image_height) = state.menu.size();
                 println!(
@@ -1488,6 +1693,7 @@ fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixels::{MarkerSignature, marker_stats};
     use crate::scene::Slab;
     use lithicraft::ui::{Button, Target};
 
@@ -2828,5 +3034,294 @@ mod tests {
             preferred_format(&capabilities),
             wgpu::TextureFormat::Bgra8Unorm
         );
+    }
+
+    #[test]
+    fn the_selection_opt_in_is_off_unless_it_asks_explicitly() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("yes")] {
+            assert!(!selection_opt_in_from(off), "{off:?} must not opt in");
+        }
+        for on in [Some("1"), Some("true")] {
+            assert!(selection_opt_in_from(on), "{on:?} must opt in");
+        }
+        // The window default follows the same rule, so the existing `--menu`
+        // smoke run keeps the plain scene unless the variable is set.
+        assert!(!Options::default().select || selection_opt_in());
+    }
+
+    #[test]
+    fn the_spawn_view_selects_nothing_within_reach() {
+        // Play opens looking at the marker on the far slab, far beyond reach, so
+        // the first frame draws the plain scene exactly as it did before.
+        let client = client();
+        assert_eq!(client.selection(), None);
+    }
+
+    #[test]
+    fn looking_down_selects_the_slab_cell_under_the_eye() {
+        let world = world();
+        let eye = Vec3::new(8.0, 3.0, 8.0);
+        let selection = world
+            .selection(eye, Vec3::NEG_Y, SELECTION_REACH)
+            .expect("the lowest slab is under the eye");
+        // The lowest slab tops out at world 0, and grid row 1 is world -1..0.
+        assert_eq!(selection.cell, [8, 1, 8]);
+        assert_eq!(selection.face, FaceDir::PosY);
+        assert!((selection.distance - 3.0).abs() <= 1.0e-5);
+        assert_eq!(world.origin_y() + selection.cell[1] as f32 + 1.0, 0.0);
+    }
+
+    #[test]
+    fn reach_is_bounded_and_inclusive_at_the_entered_face() {
+        let world = world();
+        let eye = Vec3::new(8.0, 3.0, 8.0);
+        let hit = world
+            .selection(eye, Vec3::NEG_Y, SELECTION_REACH)
+            .expect("the slab is in reach");
+        // Exactly the entered-face distance is still a hit: the picker's range
+        // is inclusive and the selection inherits that rule.
+        assert_eq!(world.selection(eye, Vec3::NEG_Y, hit.distance), Some(hit));
+        // A hair short of the face, or no range at all, selects nothing.
+        assert_eq!(
+            world.selection(eye, Vec3::NEG_Y, hit.distance - 0.001),
+            None
+        );
+        assert_eq!(world.selection(eye, Vec3::NEG_Y, 0.0), None);
+        assert_eq!(world.selection(eye, Vec3::NEG_Y, -1.0), None);
+        // A ray that never meets the grid is a miss at any reach.
+        assert_eq!(
+            world.selection(Vec3::new(8.0, 20.0, 8.0), Vec3::Y, SELECTION_REACH),
+            None
+        );
+    }
+
+    #[test]
+    fn the_decorative_marker_is_air_for_the_selection() {
+        let scene = WorldScene::default_smoke();
+        let world = PlayWorld::from_scene(&scene).expect("playable");
+        let marker = &scene.marker;
+        let middle = marker.cube_bottom_y() + marker.cube_size * 0.5;
+        let cube = world.to_grid(Vec3::new(marker.x, middle, marker.z)).floor();
+        assert!(
+            !world
+                .grid()
+                .is_solid([cube.x as usize, cube.y as usize, cube.z as usize]),
+            "the marker must not be solid in the collision grid"
+        );
+        // A ray straight through the cube travels the whole marker and selects
+        // nothing, because the decoration is not part of the world.
+        let start = Vec3::new(marker.x, middle, marker.z - marker.cube_size);
+        assert_eq!(
+            world.selection(start, Vec3::Z, marker.cube_size * 2.0),
+            None
+        );
+    }
+
+    #[test]
+    fn the_highlight_is_the_entering_face_offset_outward_in_world_space() {
+        let world = world();
+        let top = Selection {
+            cell: [8, 1, 8],
+            face: FaceDir::PosY,
+            distance: 3.0,
+        };
+        let mesh = highlight_mesh(&world, top);
+        assert_eq!(mesh.vertices.len(), 4, "one quad per selected face");
+        assert_eq!(mesh.indices.len(), 6);
+        assert_eq!(mesh.marker_vertices, 0..0);
+        for vertex in &mesh.vertices {
+            assert_eq!(vertex.color, SELECTION_COLOR);
+        }
+        let (min, max) = mesh.bounds().expect("a quad has bounds");
+        // World y 0 is the slab top; the quad sits above it by the offset and
+        // spans the cell's one-unit footprint.
+        let top_y = SELECTION_OFFSET;
+        let close = |a: f32, b: f32| (a - b).abs() <= 1.0e-5;
+        assert!(close(min[0], 8.0) && close(max[0], 9.0), "{min:?}..{max:?}");
+        assert!(close(min[1], top_y) && close(max[1], top_y));
+        assert!(close(min[2], 8.0) && close(max[2], 9.0), "{min:?}..{max:?}");
+
+        // A side face moves only on its own axis and keeps the world height.
+        let side = Selection {
+            cell: [8, 1, 8],
+            face: FaceDir::NegX,
+            distance: 3.0,
+        };
+        let (min, max) = highlight_mesh(&world, side)
+            .bounds()
+            .expect("a quad has bounds");
+        assert!(close(min[0], 8.0 - SELECTION_OFFSET));
+        assert!(close(max[0], 8.0 - SELECTION_OFFSET));
+        assert!(
+            close(min[1], -1.0) && close(max[1], 0.0),
+            "{min:?}..{max:?}"
+        );
+        assert!(close(min[2], 8.0) && close(max[2], 9.0));
+    }
+
+    #[test]
+    fn the_client_ray_is_the_view_centre_and_follows_the_look() {
+        let mut client = entering_scene();
+        assert_eq!(client.selection(), None, "the spawn looks past the fixture");
+
+        // Turn down with the real key path until the slab under the feet is in
+        // front of the centre pixel.
+        assert!(client.scene_key(SceneKey::LookDown, true));
+        for _ in 0..4 {
+            assert!(client.advance(MAX_STEP_SECONDS));
+        }
+        assert!(client.scene_key(SceneKey::LookDown, false));
+
+        let selection = client
+            .selection()
+            .expect("looking down hits the slab the walker stands on");
+        assert_eq!(selection.face, FaceDir::PosY);
+        // The spawn stands in the lowest slab's corner cell (0, *, 0).
+        assert_eq!([selection.cell[0], selection.cell[2]], [0, 0]);
+        assert!(selection.distance < SELECTION_REACH);
+        let pitch = client.motion().view().pitch();
+        let expected = lithicraft::offline_motion::EYE_HEIGHT / -pitch.sin();
+        assert!(
+            (selection.distance - expected).abs() <= 1.0e-3,
+            "the ray reaches the slab top along the view axis: {} vs {expected}",
+            selection.distance
+        );
+
+        // Looking back up loses it again, so the highlight is not sticky.
+        assert!(client.scene_key(SceneKey::LookUp, true));
+        for _ in 0..8 {
+            client.advance(MAX_STEP_SECONDS);
+        }
+        assert_eq!(client.selection(), None);
+    }
+
+    /// Whether a GPU is mandatory for this run, the same rule the smoke tests
+    /// use: unset keeps the GPU test self-skipping, `1` makes the skip fail.
+    fn gpu_required() -> bool {
+        std::env::var("LITHICRAFT_REQUIRE_GPU").as_deref() == Ok("1")
+    }
+
+    #[test]
+    fn the_selection_highlight_renders_in_front_of_the_slab_on_the_primary_backend() {
+        let instance = render::create_instance();
+        let Ok(gpu) = pollster::block_on(Gpu::init(&instance, None)) else {
+            assert!(
+                !gpu_required(),
+                "LITHICRAFT_REQUIRE_GPU=1 but no wgpu adapter for the {} backend",
+                render::primary_backend_name()
+            );
+            eprintln!(
+                "skipping: no wgpu adapter available for the {} backend",
+                render::primary_backend_name()
+            );
+            return;
+        };
+        assert_eq!(
+            format!("{:?}", gpu.adapter_info.backend),
+            render::primary_backend_name(),
+            "adapter {:?} is not on this platform's primary backend",
+            gpu.adapter_info.name
+        );
+
+        let scene = WorldScene::default_smoke();
+        let world = PlayWorld::from_scene(&scene).expect("playable");
+        let mesh = Mesh::from_scene(&scene);
+        let (width, height) = (960u32, 540u32);
+        let aspect = width as f32 / height as f32;
+
+        // Almost straight down at the lowest slab from just above it: a hit
+        // whose entered face is the slab top.
+        let eye = Vec3::new(8.0, 1.6, 8.0);
+        let direction = Vec3::new(0.0, -1.0, -0.15).normalize();
+        let selection = world
+            .selection(eye, direction, SELECTION_REACH)
+            .expect("the slab top is under the eye");
+        assert_eq!(selection.face, FaceDir::PosY);
+        let camera = Camera {
+            eye,
+            target: eye + direction,
+            up: Vec3::Y,
+            ..Camera::smoke()
+        };
+        let view_proj = camera.view_proj(aspect);
+        let signature = MarkerSignature::new(SELECTION_COLOR);
+
+        let mut renderer = Renderer::new(&gpu, render::COLOR_FORMAT, &mesh, view_proj);
+        let base =
+            render::render_offscreen(&gpu, &mut renderer, width, height).expect("base render");
+        let plain = marker_stats(&base, &signature);
+        assert_eq!(
+            plain.count, 0,
+            "the plain fixture must show no selection colour: {plain:?}"
+        );
+
+        renderer.set_mesh(&gpu, &highlight_mesh(&world, selection));
+        let lit = render::render_offscreen(&gpu, &mut renderer, width, height)
+            .expect("highlighted render");
+        let stats = marker_stats(&lit, &signature);
+        println!(
+            "metal: {} selection px in a {width}x{height} frame",
+            stats.count
+        );
+        assert!(
+            stats.count >= 100,
+            "the depth-tested highlight should be visible: {stats:?}"
+        );
+
+        // It is drawn where the selected face projects, not elsewhere.
+        let cell = selection.cell;
+        let normal = selection.face.normal();
+        let center = Vec3::new(
+            cell[0] as f32 + 0.5 + normal[0] * 0.5,
+            cell[1] as f32 + 0.5 + normal[1] * 0.5 + world.origin_y(),
+            cell[2] as f32 + 0.5 + normal[2] * 0.5,
+        );
+        let (px, py) = project_pixel(&view_proj, center, width, height).expect("face in view");
+        let bbox = stats.bbox.expect("highlight pixels have a box");
+        // Perspective makes the near edge of a quad look larger than the far
+        // one, so the box centre is not the projected face centre; the face
+        // centre has to fall inside the box.
+        assert!(
+            bbox.min_x as f32 - 2.0 <= px
+                && px <= bbox.max_x as f32 + 2.0
+                && bbox.min_y as f32 - 2.0 <= py
+                && py <= bbox.max_y as f32 + 2.0,
+            "projected face centre {px},{py} is outside the highlight box {bbox:?}"
+        );
+        // One cell face, not a slab-sized wash: this eye is 1.6 units up, so
+        // the quad is large but still a small part of the frame.
+        assert!(
+            stats.count < (width * height / 2) as usize,
+            "the highlight covers too much of the frame: {stats:?}"
+        );
+
+        // A miss keeps the plain frame: no selection colour anywhere.
+        renderer.set_mesh(&gpu, &mesh);
+        let miss =
+            render::render_offscreen(&gpu, &mut renderer, width, height).expect("miss render");
+        assert_eq!(
+            marker_stats(&miss, &signature).count,
+            0,
+            "a frame without a hit must draw no highlight"
+        );
+    }
+
+    /// Projects a world point to pixel coordinates, or `None` behind the camera.
+    fn project_pixel(
+        view_proj: &[[f32; 4]; 4],
+        point: Vec3,
+        width: u32,
+        height: u32,
+    ) -> Option<(f32, f32)> {
+        let matrix = glam::Mat4::from_cols_array_2d(view_proj);
+        let clip = matrix * point.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some((
+            (ndc.x * 0.5 + 0.5) * width as f32,
+            (0.5 - ndc.y * 0.5) * height as f32,
+        ))
     }
 }
