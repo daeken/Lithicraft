@@ -15,6 +15,15 @@
 //! exact frames. The multi-fragment exercise runs before that hand-over, because the
 //! driver closes the reliable channel when its transaction ends.
 //!
+//! A second, independent peer pair then runs the **peer-close regression**: the synthetic
+//! peer accepts exactly one `RequestNetworkSettings`, sends no reply, and closes the
+//! reliable channel. The client's close is offered to the driver's link together with the
+//! driver's real state, and only the driver's own channel closing while it is
+//! `AwaitingReply` becomes `ChannelFault::Closed`, which the next poll reports. The driver
+//! must end `Failed` with `Error::Channel(Closed)`, one honest cleanup close (printed as
+//! `Closed` or `CloseFailed` from what the channel actually reported), no retry, no reply
+//! and no Login.
+//!
 //! This is **not** evidence about stock Bedrock Dedicated Server. It does not
 //! exercise Mojang's HTTP signaling, `a=identity` assertions, admission, Bedrock
 //! login or encryption. The server side here is a synthetic peer we wrote.
@@ -59,7 +68,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use bedrock::settings_driver::{Config, Driver, Error as DriverError, Poll, State, TraceEvent};
+use bedrock::settings_driver::{
+    ChannelFault, Config, Driver, Error as DriverError, Poll, State, TraceEvent,
+};
 use bytes::BytesMut;
 use nethernet_fragment::{Channel, Reassembler, fragments};
 use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit, RTCDataChannelState};
@@ -102,7 +113,7 @@ const FRAME_MAX_BYTES: usize = 1_024;
 /// Total reassembled message bound for the synthetic peers.
 const REASSEMBLY_MAX_BYTES: usize = 64 * 1024;
 
-/// Overall wall-clock deadline for the whole proof, not per step.
+/// Wall-clock deadline for each scenario, not per step.
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
 
 /// Size of the synthetic multi-fragment payload; at 1024-byte frames this needs
@@ -133,6 +144,9 @@ struct Peer {
     local_addr: SocketAddr,
     state: RTCPeerConnectionState,
     opened: BTreeMap<RTCDataChannelId, ChannelFacts>,
+    /// Channel handles this peer observed closing, in order. Only the handle is kept, so a
+    /// report can name the channel without carrying any of its traffic.
+    closed: Vec<RTCDataChannelId>,
     inbox: Vec<Inbound>,
     candidates: Vec<String>,
     has_fingerprint: bool,
@@ -184,6 +198,7 @@ impl Peer {
             local_addr,
             state: RTCPeerConnectionState::New,
             opened: BTreeMap::new(),
+            closed: Vec::new(),
             inbox: Vec::new(),
             candidates: Vec::new(),
             has_fingerprint: false,
@@ -377,29 +392,58 @@ fn main() -> ExitCode {
         }
     };
 
-    match runtime.block_on(async { tokio::time::timeout(TEST_DEADLINE, run()).await }) {
-        Ok(Ok(report)) => {
-            print_report(&report);
+    match runtime.block_on(run_all()) {
+        Ok((settings, peer_close)) => {
+            print_report(&settings);
             println!(
                 "[nethernet-loopback] PASS: transport + fragment framing + driver-run settings exchange, no Login"
             );
+            print_peer_close_report(&peer_close);
+            println!(
+                "[nethernet-loopback] PASS: peer-close regression: one request, no reply, ChannelFault::Closed at the next poll, state Failed, no Login"
+            );
             ExitCode::SUCCESS
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             eprintln!("FAIL: {error:#}");
-            ExitCode::FAILURE
-        }
-        Err(_) => {
-            eprintln!(
-                "FAIL: overall deadline of {:?} elapsed before the exchange completed",
-                TEST_DEADLINE
-            );
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run() -> Result<Report> {
+/// Run both scenarios in turn, each with a fresh pair of loopback peers and its own deadline, so
+/// neither can hide behind the other's state.
+async fn run_all() -> Result<(Report, PeerCloseReport)> {
+    let settings =
+        within_deadline("transport + settings exchange", run_settings_exchange()).await?;
+    let peer_close = within_deadline("peer-close regression", run_peer_close()).await?;
+    Ok((settings, peer_close))
+}
+
+async fn within_deadline<F, T>(what: &str, run: F) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(TEST_DEADLINE, run).await {
+        Ok(result) => result,
+        Err(_) => {
+            bail!("{what}: deadline of {TEST_DEADLINE:?} elapsed before the exchange completed")
+        }
+    }
+}
+
+/// Both peers with their UDP sockets and the two channels the client opened, negotiated over
+/// loopback but not yet handed to any scenario.
+struct Session {
+    client: Peer,
+    server: Peer,
+    ids: Ids,
+}
+
+/// Bind both peers, open the two guide-named channels, and hand the offer and answer between
+/// them in memory. `dump_sdp` only enables the opt-in `LOOPBACK_PRINT_SDP` dump for the scenario
+/// that asks for it, so the peer-close regression never prints a description.
+async fn establish(dump_sdp: bool) -> Result<Session> {
     let mut client = Peer::new("client").await?;
     let mut server = Peer::new("server").await?;
 
@@ -439,7 +483,7 @@ async fn run() -> Result<Report> {
         .context("client did not produce a local description")?;
     client.inspect_local_sdp(&offer);
     let offer_sdp = offer.sdp.clone();
-    if std::env::var_os("LOOPBACK_PRINT_SDP").is_some() {
+    if dump_sdp && std::env::var_os("LOOPBACK_PRINT_SDP").is_some() {
         println!("--- client offer ---\n{offer_sdp}");
     }
 
@@ -460,7 +504,7 @@ async fn run() -> Result<Report> {
         .context("server did not produce a local description")?;
     server.inspect_local_sdp(&answer);
     let answer_sdp = answer.sdp.clone();
-    if std::env::var_os("LOOPBACK_PRINT_SDP").is_some() {
+    if dump_sdp && std::env::var_os("LOOPBACK_PRINT_SDP").is_some() {
         println!("--- server answer ---\n{answer_sdp}");
     }
 
@@ -487,14 +531,29 @@ async fn run() -> Result<Report> {
     check_local_candidate(&client.candidates, client.local_addr, "client")?;
     check_local_candidate(&server.candidates, server.local_addr, "server")?;
 
+    Ok(Session {
+        client,
+        server,
+        ids: Ids {
+            reliable: reliable_id,
+            unreliable: unreliable_id,
+        },
+    })
+}
+
+/// Scenario 1: the fragment exercise, then the settings transaction over that same reliable
+/// channel, ending with the driver's own close observed by both peers.
+async fn run_settings_exchange() -> Result<Report> {
+    let Session {
+        mut client,
+        mut server,
+        ids,
+    } = establish(true).await?;
+
     let mut script = Script::new()?;
-    let ids = Ids {
-        reliable: reliable_id,
-        unreliable: unreliable_id,
-    };
     // The driver's channel and the event loop share one reassembler through this handle. The
     // driver borrows the live channel for its whole transaction and is dropped inside `drive`.
-    let handle = LinkHandle::new()?;
+    let handle = LinkHandle::new(ids.reliable)?;
     let mut link = LiveChannel::new(Rc::clone(&client.pc), ids.reliable, &handle);
     let SettingsRun {
         state: driver_state,
@@ -615,6 +674,331 @@ async fn run() -> Result<Report> {
     })
 }
 
+/// What the peer-close regression observed and checked. Redacted like the driver's own trace:
+/// enums, channel handles, packet ids and counts. No payload bytes, endpoint or SDP.
+struct PeerCloseReport {
+    state: State,
+    error: DriverError,
+    trace: Vec<TraceEvent>,
+    close_calls: usize,
+    close_outcome: Option<std::result::Result<(), ChannelFault>>,
+    requests_observed: usize,
+    request_len: usize,
+    request_frames: Vec<Vec<u8>>,
+    received_frames: usize,
+    recorded_closes: usize,
+    pending_polls: usize,
+    packet_ids: BTreeSet<u16>,
+    timeout_millis: u64,
+}
+
+/// Scenario 2: the early-close regression. The synthetic peer accepts exactly one request, sends
+/// no reply, and closes the reliable channel. The driver must see that as
+/// `ChannelFault::Closed` at its next poll, end `Failed` with one honest cleanup close, and never
+/// retry or report success.
+async fn run_peer_close() -> Result<PeerCloseReport> {
+    let Session {
+        mut client,
+        mut server,
+        ids,
+    } = establish(false).await?;
+    let deadline = Instant::now() + TEST_DEADLINE;
+    let clock = ExchangeClock::new(Instant::now());
+    let mut client_buf = vec![0u8; 65_536];
+    let mut server_buf = vec![0u8; 65_536];
+
+    // No probe traffic in this scenario: nothing may reach the peer before the driver's single
+    // request, so the peer can only ever observe that one message.
+    loop {
+        pump(&mut client)?;
+        pump(&mut server)?;
+        if client.state == RTCPeerConnectionState::Connected
+            && server.state == RTCPeerConnectionState::Connected
+            && has_open_channel(&client, RELIABLE_LABEL)
+            && has_open_channel(&server, RELIABLE_LABEL)
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "peer-close: the reliable channel did not open before the deadline"
+        );
+        tick(
+            &mut client,
+            &mut server,
+            deadline,
+            &mut client_buf,
+            &mut server_buf,
+        )
+        .await?;
+    }
+
+    let handle = LinkHandle::new(ids.reliable)?;
+    let mut link = LiveChannel::new(Rc::clone(&client.pc), ids.reliable, &handle);
+    let remaining_millis = clock.remaining_millis(deadline);
+    ensure!(
+        remaining_millis > 0,
+        "peer-close: no time left to start the settings transaction"
+    );
+    let mut driver = Driver::new(
+        &mut link,
+        &clock,
+        Config {
+            timeout_millis: remaining_millis,
+            ..Config::fixture()
+        },
+    );
+
+    // The driver's one send. From here it is `AwaitingReply`, which is the only state in which a
+    // peer close of its channel is a channel fault.
+    ensure!(
+        driver.poll().context("peer-close: driver send")? == Poll::Pending,
+        "peer-close: the driver's first poll must send and report Pending"
+    );
+    ensure!(
+        driver.state() == State::AwaitingReply,
+        "peer-close: the driver did not enter AwaitingReply: {:?}",
+        driver.state()
+    );
+    println!(
+        "[nethernet-loopback] peer-close: driver request sent, state={:?}",
+        driver.state()
+    );
+
+    let mut script = CloseScript::new()?;
+    let mut pending_polls = 0usize;
+    let mut recorded_closes = 0usize;
+    let error = loop {
+        pump(&mut client)?;
+        // Every close the client observes is offered to the link together with the driver's
+        // real state; the link decides whether it is the driver's channel closing while it
+        // waits, and nothing else may be turned into a fault here.
+        for id in std::mem::take(&mut client.closed) {
+            ensure!(
+                handle.note_peer_close(id, driver.state()),
+                "peer-close: a channel close was not recorded as the driver's fault: id {id} state {:?}",
+                driver.state()
+            );
+            recorded_closes += 1;
+            println!(
+                "[nethernet-loopback] peer-close: client observed close id={id} while state={:?}, recorded ChannelFault::Closed",
+                driver.state()
+            );
+        }
+        pump(&mut server)?;
+        take_inbox(&mut server, &mut |label, data| {
+            script.server_frame(label, &data)
+        })?;
+        ensure!(
+            client.inbox.is_empty(),
+            "peer-close: the synthetic peer sent data after the request"
+        );
+        if script.requests == 1 && !script.closed {
+            close_server_reliable(&mut server)?;
+            script.closed = true;
+        }
+        match driver.poll() {
+            Ok(Poll::Pending) => pending_polls += 1,
+            Ok(Poll::Reply(_)) => {
+                bail!("peer-close: the driver decoded a reply, but the synthetic peer sent none")
+            }
+            Err(error) => break error,
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "peer-close: deadline reached before the close fault reached the driver"
+        );
+        tick(
+            &mut client,
+            &mut server,
+            deadline,
+            &mut client_buf,
+            &mut server_buf,
+        )
+        .await?;
+    };
+
+    // Read what the driver did while it still owns the channel borrow.
+    let state = driver.state();
+    let trace = driver.trace().to_vec();
+    // Failed is terminal: no retry, no second close, and never a successful `finish`.
+    let after_failure = driver.poll();
+    let finished = driver.finish();
+    drop(driver);
+
+    let close_calls = link.close_calls();
+    let close_outcome = link.last_close();
+    let sent = link.sent();
+    let received = handle.received();
+    let completed = handle.completed();
+
+    ensure!(
+        error == DriverError::Channel(ChannelFault::Closed),
+        "peer-close: the next poll must report Channel(Closed), got {error:?}"
+    );
+    ensure!(
+        state == State::Failed,
+        "peer-close: the driver must end Failed, got {state:?}"
+    );
+    ensure!(
+        recorded_closes == 1,
+        "peer-close: {recorded_closes} closes were recorded as the fault; exactly one is expected"
+    );
+    ensure!(
+        close_calls == 1,
+        "peer-close: the driver asked for {close_calls} cleanup closes; its contract is exactly one"
+    );
+    let close_event = match close_outcome {
+        Some(Ok(())) => TraceEvent::Closed,
+        Some(Err(_)) => TraceEvent::CloseFailed,
+        None => bail!("peer-close: the driver never asked the channel to close"),
+    };
+    ensure!(
+        trace
+            == [
+                TraceEvent::RequestSent {
+                    packet_id: settings::PACKET_ID_REQUEST_NETWORK_SETTINGS,
+                    message_len: script.request_len,
+                },
+                close_event,
+            ],
+        "peer-close: unexpected driver trace: {trace:?}"
+    );
+    ensure!(
+        script.requests == 1,
+        "peer-close: the peer observed {} requests; exactly one is expected",
+        script.requests
+    );
+    ensure!(
+        script.packet_ids == BTreeSet::from([settings::PACKET_ID_REQUEST_NETWORK_SETTINGS]),
+        "peer-close: unexpected packet ids: {:?}",
+        script.packet_ids
+    );
+    ensure!(
+        sent.len() == 1 && sent[0].bytes() == fixture::expected_request_frame(),
+        "peer-close: the driver sent {} frame(s); exactly the fixture request is expected",
+        sent.len()
+    );
+    ensure!(
+        received.is_empty() && completed.is_empty(),
+        "peer-close: the driver's channel received {} frame(s) although the peer sent none",
+        received.len()
+    );
+    ensure!(
+        after_failure
+            == Err(DriverError::WrongState {
+                state: State::Failed
+            }),
+        "peer-close: a poll after the failure must be refused in Failed, got {after_failure:?}"
+    );
+    ensure!(
+        finished
+            == Err(DriverError::WrongState {
+                state: State::Failed
+            }),
+        "peer-close: finish must be refused in Failed, got {finished:?}"
+    );
+
+    Ok(PeerCloseReport {
+        state,
+        error,
+        trace,
+        close_calls,
+        close_outcome,
+        requests_observed: script.requests,
+        request_len: script.request_len,
+        request_frames: sent.iter().map(Frame::bytes).collect(),
+        received_frames: received.len(),
+        recorded_closes,
+        pending_polls,
+        packet_ids: script.packet_ids,
+        timeout_millis: remaining_millis,
+    })
+}
+
+/// The synthetic peer's side of the peer-close scenario: read the driver's request, keep its
+/// packet id and length, and send nothing back.
+struct CloseScript {
+    reassembler: Reassembler,
+    requests: usize,
+    request_len: usize,
+    closed: bool,
+    packet_ids: BTreeSet<u16>,
+}
+
+impl CloseScript {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            reassembler: new_reassembler(Channel::Reliable, "peer-close server reliable")?,
+            requests: 0,
+            request_len: 0,
+            closed: false,
+            packet_ids: BTreeSet::new(),
+        })
+    }
+
+    /// Consume one message the synthetic peer received. Only the driver's request is allowed, and
+    /// only once; the request bytes are checked but never printed.
+    fn server_frame(&mut self, label: &str, data: &[u8]) -> Result<()> {
+        ensure!(
+            label == RELIABLE_LABEL,
+            "peer-close: the peer received traffic on {label:?}"
+        );
+        let complete = self
+            .reassembler
+            .push(data)
+            .map_err(reassembler)?
+            .map(<[u8]>::to_vec);
+        let Some(message) = complete else {
+            return Ok(());
+        };
+        ensure!(
+            self.requests == 0,
+            "peer-close: the peer received a second reliable message"
+        );
+        let (id, payload) = fixture::decode_packet(&message)?;
+        ensure!(
+            id == settings::PACKET_ID_REQUEST_NETWORK_SETTINGS,
+            "peer-close: expected RequestNetworkSettings (193), got id {id}"
+        );
+        settings::RequestNetworkSettings::from_payload(payload)?
+            .verify_protocol(fixture::expected_request_version())?;
+        ensure!(
+            message == fixture::request_network_settings().as_slice(),
+            "peer-close: the request bytes differ from the fixture"
+        );
+        self.packet_ids.insert(id);
+        self.request_len = message.len();
+        self.requests += 1;
+        println!(
+            "[nethernet-loopback] peer-close: the synthetic peer received 1 frame, packet_id={id} len={}",
+            message.len()
+        );
+        Ok(())
+    }
+}
+
+/// Close the synthetic peer's reliable channel: the early close this regression is about. The
+/// peer sends nothing else, so the driver has no reply to receive.
+fn close_server_reliable(server: &mut Peer) -> Result<()> {
+    let id = server_channel_id(server, RELIABLE_LABEL)?;
+    let mut pc = server.pc.borrow_mut();
+    let Some(mut channel) = pc.data_channel(id) else {
+        bail!("peer-close: the peer's reliable channel is no longer registered")
+    };
+    channel
+        .close()
+        .context("peer-close: close the peer's reliable channel")?;
+    println!(
+        "[nethernet-loopback] peer-close: the synthetic peer closed its {RELIABLE_LABEL} id={id} without sending a reply"
+    );
+    Ok(())
+}
+
+fn has_open_channel(peer: &Peer, label: &str) -> bool {
+    peer.opened.values().any(|facts| facts.label == label)
+}
+
 struct Ids {
     reliable: RTCDataChannelId,
     unreliable: RTCDataChannelId,
@@ -694,6 +1078,20 @@ async fn drive(
 
     let reply = loop {
         pump(client)?;
+        // The driver's channel must not go away under it while it waits for the reply. If the
+        // peer closed it here, the link records the fault the next poll would report, and this
+        // scenario is the wrong place for that: fail with the channel id instead.
+        for id in std::mem::take(&mut client.closed) {
+            ensure!(
+                !handle.note_peer_close(id, driver.state()),
+                "the driver's channel closed while it awaited the reply: id {id} state {:?}",
+                driver.state()
+            );
+            ensure!(
+                id == ids.reliable,
+                "the client observed a close of a channel the driver does not own: id {id}"
+            );
+        }
         pump(server)?;
         take_inbox(server, &mut |label, data| script.server_frame(label, &data))?;
         take_inbox(client, &mut |label, data| {
@@ -819,6 +1217,25 @@ async fn drive(
         &mut server_buf,
     )
     .await?;
+
+    // The close the client observes here is the driver's own close, seen outside
+    // `AwaitingReply`: it must be counted as a close and never as a channel fault, or the
+    // peer-close regression would be indistinguishable from the normal path.
+    let closes = client.closed.clone();
+    ensure!(
+        closes.iter().all(|id| *id == ids.reliable),
+        "the client observed closes of channels the driver does not own: {closes:?}"
+    );
+    ensure!(
+        handle.fault_detail().is_none(),
+        "the driver's own close was recorded as a channel fault: {:?}",
+        handle.fault_detail()
+    );
+    println!(
+        "[nethernet-loopback] after the driver's own close the client observed {} channel close(s) (driver's channel id={}); none was recorded as a fault",
+        closes.len(),
+        ids.reliable
+    );
 
     Ok(SettingsRun {
         state,
@@ -951,6 +1368,7 @@ fn pump(peer: &mut Peer) -> Result<()> {
         pc,
         socket,
         opened,
+        closed,
         inbox,
         state,
         ..
@@ -982,6 +1400,7 @@ fn pump(peer: &mut Peer) -> Result<()> {
             }
             RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnClose(id)) => {
                 opened.remove(&id);
+                closed.push(id);
             }
             _ => {}
         }
@@ -1337,5 +1756,37 @@ fn print_report(report: &Report) {
     println!(
         "[nethernet-loopback] bedrock packet ids seen={:?} (no Login)",
         report.packet_ids
+    );
+}
+
+/// Print the peer-close regression. Everything here is an enum, a channel handle, a packet id or
+/// a count: the negative case never prints payload bytes, an endpoint or an SDP.
+fn print_peer_close_report(report: &PeerCloseReport) {
+    let close_outcome = match report.close_outcome {
+        Some(Ok(())) => "Closed",
+        Some(Err(ChannelFault::Closed)) => "CloseFailed(Closed)",
+        Some(Err(ChannelFault::Unavailable)) => "CloseFailed(Unavailable)",
+        None => "none",
+    };
+    println!(
+        "[nethernet-loopback] peer-close: requests={} request_len={} replies={} logins={} retries={} close_calls={} close_outcome={} state={:?} error={:?} timeout_ms={}",
+        report.requests_observed,
+        report.request_len,
+        report.received_frames,
+        usize::from(report.packet_ids.contains(&fixture::PACKET_ID_LOGIN)),
+        report.request_frames.len().saturating_sub(1),
+        report.close_calls,
+        close_outcome,
+        report.state,
+        report.error,
+        report.timeout_millis
+    );
+    println!(
+        "[nethernet-loopback] peer-close: recorded_closes={} pending_polls={} received_frames={} packet_ids={:?} trace={:?}",
+        report.recorded_closes,
+        report.pending_polls,
+        report.received_frames,
+        report.packet_ids,
+        report.trace
     );
 }

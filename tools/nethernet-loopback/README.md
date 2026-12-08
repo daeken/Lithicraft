@@ -24,8 +24,11 @@ cargo run  --offline --locked --manifest-path tools/nethernet-loopback/Cargo.tom
 cargo test --offline --locked --manifest-path tools/nethernet-loopback/Cargo.toml
 ```
 
-A successful run prints one `PASS` line and exits 0. Any assertion failure, a
-refused frame, or the overall 20-second deadline prints `FAIL: ...` and exits 1.
+One process runs two scenarios, each with its own fresh peer pair and its own
+20-second deadline: the settings exchange above, then the peer-close regression
+described below. A successful run prints one `PASS` line per scenario and exits 0.
+Any assertion failure, a refused frame, or either deadline prints `FAIL: ...` and
+exits 1.
 
 ## What this proves, and what it does not
 
@@ -58,6 +61,13 @@ Proved by the run:
 - Only packet ids 193 and 143 are seen. `Login` (id 1) is never built or sent.
 - No STUN/TURN server appears in either SDP, and neither SDP carries an
   `a=identity` line.
+- The second peer pair runs the early-close regression: the synthetic peer accepts
+  the one `RequestNetworkSettings`, sends no reply, and closes its reliable channel.
+  The client's observed close of the driver's own channel while the driver is
+  `AwaitingReply` is recorded as `ChannelFault::Closed` and reaches the next poll, so
+  the driver ends `Failed` with `Error::Channel(Closed)` - not `TimedOut`. Its trace is
+  `[RequestSent { packet_id: 193, message_len: 6 }, CloseFailed]`, it asked for exactly
+  one cleanup close, and no reply, retry or `Login` appears.
 
 Not proved, and not claimed:
 
@@ -128,6 +138,8 @@ no server, no authentication, and no Bedrock login.
    `RequestNetworkSettings`, accepts one `NetworkSettings` reply from the scripted
    server, closes the channel and returns the decoded reply. The harness then waits
    until both peers have observed that close.
+7. A second, independent pair of peers repeats steps 1-4 without the phase-A probe
+   traffic, then runs the peer-close regression below.
 
 ## The settings driver, as wired here
 
@@ -149,10 +161,47 @@ until this tool's 20-second deadline. A stalled reply therefore ends as the
 driver's `TimedOut` rather than the outer timeout, and the driver's close path
 still runs on that failure. Nothing in that envelope is a stock-server claim.
 
-`cargo test` runs 38 tests here: the fixture, settings, fragment and driver suites
-(the driver's ten included), plus two for the receive-side hand-off, which check
-that three frames reassemble into one message and that a refused or empty frame
-becomes a recorded channel fault.
+`cargo test` runs 40 tests here: the fixture, settings, fragment and driver suites
+(the driver's ten included), plus four for the receive-side hand-off and the
+peer-close accounting. They check that three frames reassemble into one message,
+that a refused or empty frame becomes a recorded channel fault, that a close of the
+driver's channel while it is `AwaitingReply` becomes `ChannelFault::Closed` and is
+reported by the next poll with one cleanup close and no retry, and that a close of
+another channel, or one seen before the request or after the reply, is not recorded
+as a fault.
+
+## The peer-close regression
+
+The event loop already removes a channel from its open set on `OnClose`. That is not
+enough for the driver: a peer that closes the reliable channel after the request would
+otherwise leave the driver polling until its own deadline and reporting `TimedOut`, which
+is the wrong story. `LinkHandle::note_peer_close(id, state)` is the one place that decides
+what such a close means, and it uses the driver's own `State` rather than a copy of it:
+
+- the close is the driver's channel (matching handle) **and** the driver is in
+  `State::AwaitingReply` **and** no fault is recorded yet: the link records
+  `ChannelFault::Closed`, and the driver's next `recv` returns it, so the next `poll`
+  fails with `Error::Channel(Closed)` and the driver takes its one cleanup close. No
+  packet, retry or second close is added;
+- anything else - a close of another channel, a close before the request, a close after
+  the reply - is counted as a close and not as a fault, and can never overwrite a fault
+  that was already recorded.
+
+The scenario in `main.rs` drives exactly that: the synthetic peer accepts one
+`RequestNetworkSettings` (id 193, the fixture bytes), sends **no** reply, and closes its
+reliable channel. The run then requires `Error::Channel(Closed)`, `State::Failed`, one
+close call, `[RequestSent { 193, 6 }, Closed | CloseFailed]` as the trace, one recorded
+close, no received frame, no reply frame, one request and packet ids `{193}`.
+
+`LiveChannel::close` keeps what the channel actually reported, so the trace's last event
+is checked against the real outcome instead of being assumed: in this run the channel has
+already been removed by the peer's close, the cleanup close reports
+`ChannelFault::Closed`, and the driver honestly records `CloseFailed`. A run that could
+close for real would print and check `Closed` instead. Neither is faked.
+
+The regression prints only enums, channel handles, packet ids and counts. The negative
+case never prints payload bytes, an endpoint or an SDP, and it does not enable the
+`LOOPBACK_PRINT_SDP` dump even when that variable is set.
 
 ## Fragment framing
 
@@ -199,10 +248,14 @@ throttling off.)
 Loopback only: no multicast, no broadcast, no LAN listener, so this should not
 trigger the macOS local-network privacy prompt. If it does, something is binding
 more than `127.0.0.1` and that is a bug. `LOOPBACK_PRINT_SDP=1` prints both SDPs
-for inspection.
+of the settings-exchange scenario for inspection; the peer-close regression never
+prints one.
 
 ## Status
 
 Synthetic loopback proof only. It says nothing about stock BDS admission, the
 signaling endpoints a console or client would use, `a=identity` acceptance, or
 Bedrock login. Those remain separate, unverified gates in `MILESTONE-1.md`.
+The peer-close regression pins this crate's own behavior when the peer closes the
+reliable channel; it is not evidence about how a stock server closes a session or
+what a stock client does with it.
