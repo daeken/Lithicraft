@@ -22,16 +22,29 @@
 //! * the miss frame is byte-identical to the control frame, so no highlight is
 //!   drawn without a hit.
 //!
-//! **What this is not.** It is not gameplay. Nothing here edits the fixture,
-//! moves the camera, handles input, opens a window, changes `--voxel-fixture`,
-//! or draws a menu overlay. It uses the existing `framing_camera`, `Mesh`,
-//! `Renderer` and offscreen readback paths; no renderer code is replaced. There
-//! is no network, server, stock asset or Bedrock block-selection claim, and the
-//! highlight is a Lithicraft prototype convention, not a Minecraft outline.
+//! **The opt-in removal proof.** `--removal` adds one reversible edit to the
+//! same run. It takes the cell the marker ray picked, writes `AIR` over that
+//! cell's palette index in a copy of the committed file's bytes held in memory,
+//! and decodes the copy, so exactly one occupied cell of the fixture becomes
+//! empty and no fixture file is touched. It then checks that the same ray
+//! reaches the occupied cell behind the removed one, that the frame loses every
+//! marker-coloured pixel, and, after the recorded index is written back, that
+//! the bytes equal the committed file again and the restored frame is
+//! byte-identical to the control. That frame is written at `-removed` and the
+//! restored one at `-restored`; a default run writes neither.
+//!
+//! **What this is not.** It is not gameplay. The edit exists only in this
+//! process: nothing is saved or persisted, and no input, window,
+//! `--voxel-fixture` change or menu overlay is involved. It uses the existing
+//! `framing_camera`, `Mesh`, `Renderer` and offscreen readback paths; no
+//! renderer code is replaced. There is no network, server, stock asset or
+//! Bedrock selection or block-breaking claim, and the highlight is a Lithicraft
+//! prototype convention, not a Minecraft outline.
 //!
 //! ```text
 //! cargo run --example voxel_pick_preview
 //! cargo run --example voxel_pick_preview -- --out target/pick.png --size 640x360
+//! cargo run --example voxel_pick_preview -- --removal
 //! ```
 
 // The client modules below are shared with the binary, which uses all of them;
@@ -64,7 +77,10 @@ use glam::{Mat4, Vec3, Vec4};
 use crate::mesh::{Mesh, VoxelFace};
 use crate::pixels::{BBox, MarkerSignature, marker_stats};
 use crate::render::{Camera, OffscreenImage};
-use crate::voxel_fixture::{Cell, FixturePair, Subchunk, framing_camera, project_to_pixels};
+use crate::voxel_fixture::{
+    AIR, Cell, FixturePair, HEADER_LEN, HILL_WITH_MARKER, PALETTE_ENTRY_LEN, PixelDiff, Subchunk,
+    framing_camera, pixel_diff, project_to_pixels,
+};
 use crate::voxel_pick::{Hit, Ray, pick};
 
 /// Control output path when `--out` is not given; `-a`, `-b` and `-miss` are
@@ -86,11 +102,23 @@ const FACE_CENTRE_SLACK: f32 = 6.0;
 const HIGHLIGHT_A: [f32; 4] = [1.0, 0.02, 0.02, 1.0];
 /// Second selected face colour. The fixture palette has no dominant-blue block.
 const HIGHLIGHT_B: [f32; 4] = [0.02, 0.02, 1.0, 1.0];
+/// The cell the marker ray reaches once the marker cell is empty.
+///
+/// The framing camera looks at the summit from the +X/+Y/+Z side, so the ray
+/// leaves the emptied marker cell downwards and towards -X/-Z, crosses the air
+/// cell `(7, 6, 7)` where the hill slopes away from the summit, and enters the
+/// grass top at `(7, 5, 7)` through its +Y face. This is checked against the
+/// fixture rather than assumed: the proof and its test both require this exact
+/// cell, so a fixture or camera change that moves the ray fails instead of
+/// silently documenting something else.
+const NEXT_AFTER_REMOVAL: Cell = [7, 5, 7];
 
 /// What the command line asked for.
 struct Request {
     out: PathBuf,
     size: (u32, u32),
+    /// Run the opt-in removal proof as well as the selection proof.
+    removal: bool,
 }
 
 /// One camera ray, the pixel it came from, and the cell it selects.
@@ -131,11 +159,15 @@ fn main() {
 
 fn usage() {
     println!(
-        "usage: voxel_pick_preview [--out FILE] [--size WxH]\n\n\
+        "usage: voxel_pick_preview [--out FILE] [--size WxH] [--removal]\n\n\
          Casts two framing-camera rays into the owned LXVB marker fixture,\n\
          highlights each selected face in its own PNG, and proves a corner ray\n\
          misses without drawing anything. FILE is the unhighlighted control\n\
          frame; FILE-a, FILE-b and FILE-miss sit next to it.\n\n\
+         --removal also removes the ray-picked marker cell in memory, checks the\n\
+         ray reaches the cell behind it, writes the recorded palette index back\n\
+         and requires the restored frame to match the control; it writes\n\
+         FILE-removed and FILE-restored. Fixture files are never rewritten.\n\n\
          Defaults: --out {DEFAULT_OUT}, --size {}x{}.",
         DEFAULT_SIZE.0, DEFAULT_SIZE.1
     );
@@ -145,12 +177,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Request>,
     let mut request = Request {
         out: PathBuf::from(DEFAULT_OUT),
         size: DEFAULT_SIZE,
+        removal: false,
     };
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--help" | "-h" => return Ok(None),
             "--out" | "-o" => request.out = PathBuf::from(value(&flag, &mut args)?),
             "--size" => request.size = size(&value(&flag, &mut args)?)?,
+            "--removal" => request.removal = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -259,12 +293,30 @@ fn run(request: &Request) -> Result<()> {
     );
 
     let proof = render_proof(&gpu, chunk, &shots, view_proj, request.size)?;
+    // The opt-in edit runs before anything is written, so a failed proof leaves
+    // no half-written sequence of frames on disk.
+    let removal = if request.removal {
+        Some(render_removal(
+            &gpu,
+            chunk,
+            marker_shot,
+            &proof.control,
+            view_proj,
+            request.size,
+        )?)
+    } else {
+        None
+    };
 
     let outputs = output_paths(&request.out)?;
     pixels::write_png(&outputs.control, &proof.control)?;
     pixels::write_png(&outputs.a, &proof.images[0])?;
     pixels::write_png(&outputs.b, &proof.images[1])?;
     pixels::write_png(&outputs.miss, &proof.miss)?;
+    if let Some(removal) = &removal {
+        pixels::write_png(&outputs.removed, &removal.removed_frame)?;
+        pixels::write_png(&outputs.restored, &removal.restored_frame)?;
+    }
 
     println!(
         "rendered {}x{} -> {}, {}, {} and {}",
@@ -294,6 +346,36 @@ fn run(request: &Request) -> Result<()> {
         "miss: frame is byte-identical to the control frame ({} bytes)",
         proof.miss.rgba.len()
     );
+    if let Some(removal) = &removal {
+        println!(
+            "removal: the ray picked cell {:?} through {:?} at {:.3}; it held palette index {}",
+            marker_shot.cell, marker_shot.hit.face, marker_shot.hit.distance, removal.marker_index
+        );
+        println!(
+            "removal: set to air in memory, {} -> {} solid cells; {} px differ from the \
+             control and {} marker px become 0",
+            chunk.solid_count(),
+            removal.removed.solid_count(),
+            removal.diff.count,
+            removal.marker_before
+        );
+        println!(
+            "removal: the same ray now enters {:?} through {:?} at {:.3}",
+            removal.next_hit.cell, removal.next_hit.face, removal.next_hit.distance
+        );
+        println!(
+            "restore: index {} written back, {} solid cells again; bytes equal the committed \
+             file and the frame is byte-identical to the control ({} bytes)",
+            removal.marker_index,
+            removal.restored.solid_count(),
+            removal.restored_frame.rgba.len()
+        );
+        println!(
+            "removal: wrote {} and {}",
+            outputs.removed.display(),
+            outputs.restored.display()
+        );
+    }
     println!("voxel pick preview OK (offscreen, offline, no stock claim)");
     Ok(())
 }
@@ -586,6 +668,238 @@ fn bbox_contains(bbox: BBox, point: (f32, f32), slack: f32) -> bool {
         && point.1 <= bbox.max_y as f32 + slack
 }
 
+/// Offset of one cell's palette index in an `LXVB` file.
+///
+/// This is the layout `fixtures/voxel/README.md` documents: a fixed header, four
+/// bytes per palette entry, then one index per cell with X fastest, then Z, then
+/// Y. [`edited_copy`] decodes what it writes here and compares every cell, so a
+/// mistake in this arithmetic cannot pass silently.
+fn cell_offset(dims: [usize; 3], palette_len: usize, cell: Cell) -> usize {
+    HEADER_LEN + palette_len * PALETTE_ENTRY_LEN + (cell[1] * dims[2] + cell[2]) * dims[0] + cell[0]
+}
+
+/// Every cell of a subchunk in fixed X-fastest, then Z, then Y order.
+fn all_cells(dims: [usize; 3]) -> Vec<Cell> {
+    let [width, height, depth] = dims;
+    let mut cells = Vec::with_capacity(width * height * depth);
+    for y in 0..height {
+        for z in 0..depth {
+            for x in 0..width {
+                cells.push([x, y, z]);
+            }
+        }
+    }
+    cells
+}
+
+/// A copy of the committed fixture bytes and the chunk they decode to.
+struct EditedCopy {
+    /// `source` with one cell's palette index replaced, and no other byte.
+    bytes: Vec<u8>,
+    /// The chunk [`Subchunk::decode`] reads out of those bytes.
+    chunk: Subchunk,
+}
+
+/// Rewrites one cell's palette index in an in-memory copy of `source`.
+fn replaced_cell(source: &[u8], chunk: &Subchunk, cell: Cell, index: u8) -> Result<Vec<u8>> {
+    let offset = cell_offset(chunk.dims(), chunk.palette().len(), cell);
+    let mut bytes = source.to_vec();
+    let stored = bytes.get(offset).copied().with_context(|| {
+        format!(
+            "cell {cell:?} maps to byte {offset}, past the {}-byte file",
+            source.len()
+        )
+    })?;
+    ensure!(
+        Some(stored) == chunk.index(cell),
+        "byte {offset} holds index {stored} but the decoded cell {cell:?} holds {:?}",
+        chunk.index(cell)
+    );
+    bytes[offset] = index;
+    Ok(bytes)
+}
+
+/// `source` with one cell's index replaced, decoded and proven to differ nowhere else.
+///
+/// A write that restores the index already stored in the file changes no cell at
+/// all, which is why this checks the changed set rather than requiring exactly
+/// one. The result is a real [`Subchunk`], so the picker and the mesher see it
+/// exactly as they see a decoded file. Nothing is written anywhere.
+fn edited_copy(source: &[u8], chunk: &Subchunk, cell: Cell, index: u8) -> Result<EditedCopy> {
+    let bytes = replaced_cell(source, chunk, cell, index)?;
+    let edited = Subchunk::decode(&bytes).context("decoding the edited in-memory fixture")?;
+    ensure!(
+        edited.dims() == chunk.dims() && edited.palette() == chunk.palette(),
+        "editing cell {cell:?} changed the fixture's dims or palette"
+    );
+    let changed: Vec<Cell> = all_cells(chunk.dims())
+        .into_iter()
+        .filter(|&cell| edited.index(cell) != chunk.index(cell))
+        .collect();
+    ensure!(
+        changed.iter().all(|&changed| changed == cell),
+        "editing cell {cell:?} also changed cells {changed:?}"
+    );
+    ensure!(
+        edited.index(cell) == Some(index),
+        "cell {cell:?} holds {:?} after the edit instead of index {index}",
+        edited.index(cell)
+    );
+    Ok(EditedCopy {
+        bytes,
+        chunk: edited,
+    })
+}
+
+/// One in-memory removal of the ray-picked cell and its exact undo.
+struct RemovalProof {
+    /// The fixture with the picked cell empty.
+    removed: Subchunk,
+    /// The fixture with the recorded index written back.
+    restored: Subchunk,
+    /// Palette index the picked cell carried before the removal.
+    marker_index: u8,
+    /// Where the same ray lands once that cell is empty.
+    next_hit: Hit,
+    /// What changed between the control frame and the removal frame.
+    diff: PixelDiff,
+    /// Marker-coloured pixels in the control frame, for the report.
+    marker_before: usize,
+    /// The frame with the picked cell empty.
+    removed_frame: OffscreenImage,
+    /// The frame after the undo.
+    restored_frame: OffscreenImage,
+}
+
+/// Removes the ray-picked cell in memory, checks it, then restores it exactly.
+///
+/// `marker_shot` is the shot [`choose_shots`] aimed at the marker cell, so the
+/// cell removed here is the one a camera ray actually selected. The undo writes
+/// back the recorded index, not merely any solid one, and is checked against the
+/// committed file's bytes rather than against a second decode of them.
+fn render_removal(
+    gpu: &render::Gpu,
+    chunk: &Subchunk,
+    marker_shot: &Shot,
+    control: &OffscreenImage,
+    view_proj: [[f32; 4]; 4],
+    size: (u32, u32),
+) -> Result<RemovalProof> {
+    ensure!(
+        Subchunk::decode(HILL_WITH_MARKER)? == *chunk,
+        "the removal proof edits the committed file, but the chunk it got is not that file"
+    );
+    let marker = marker_shot.cell;
+    ensure!(
+        marker_shot.hit.cell == cell_i32(marker),
+        "the marker shot entered cell {:?}, not the marker cell {marker:?}",
+        marker_shot.hit.cell
+    );
+    let marker_index = chunk
+        .index(marker)
+        .with_context(|| format!("the marker cell {marker:?} is outside the subchunk"))?;
+    ensure!(
+        marker_index != AIR,
+        "the ray picked cell {marker:?}, which already holds air"
+    );
+
+    // Remove exactly that cell, in a copy of the file's bytes.
+    let removed = edited_copy(HILL_WITH_MARKER, chunk, marker, AIR)?;
+    ensure!(
+        !removed.chunk.is_solid(marker) && removed.chunk.solid_count() + 1 == chunk.solid_count(),
+        "the removal left {} solid cells, expected one fewer than {}",
+        removed.chunk.solid_count(),
+        chunk.solid_count()
+    );
+    let removed_frame = render_mesh(
+        gpu,
+        &Mesh::from_voxel_faces(&removed.chunk.exposed_faces()),
+        view_proj,
+        size,
+    )?;
+
+    // The block is gone from the picture, and the hill behind it is not.
+    let marker_signature = MarkerSignature::new(chunk.color(marker_index));
+    let marker_before = marker_stats(control, &marker_signature).count;
+    ensure!(
+        marker_before >= MIN_HIGHLIGHT_PIXELS,
+        "the control frame shows only {marker_before} marker-coloured pixels, so the \
+         removal has nothing visible to remove"
+    );
+    let marker_after = marker_stats(&removed_frame, &marker_signature).count;
+    ensure!(
+        marker_after == 0,
+        "the frame still shows {marker_after} marker-coloured pixels after removing {marker:?}"
+    );
+    let diff = pixel_diff(control, &removed_frame)?;
+    ensure!(
+        diff.count >= MIN_HIGHLIGHT_PIXELS && diff.bbox.is_some(),
+        "removing cell {marker:?} changed only {} pixels of the frame",
+        diff.count
+    );
+
+    // The same ray now reaches the occupied cell behind the one it removed.
+    let next_hit = pick(&removed.chunk, &marker_shot.ray).with_context(|| {
+        format!(
+            "the marker ray reaches no solid cell once {marker:?} is empty; \
+             this proof documents cell {NEXT_AFTER_REMOVAL:?} behind it"
+        )
+    })?;
+    ensure!(
+        next_hit.cell == cell_i32(NEXT_AFTER_REMOVAL),
+        "with {marker:?} empty the ray enters {:?} through {:?} at {:.3}, not the \
+         documented cell {NEXT_AFTER_REMOVAL:?}",
+        next_hit.cell,
+        next_hit.face,
+        next_hit.distance
+    );
+    ensure!(
+        next_hit.distance > marker_shot.hit.distance,
+        "the next cell is at {:.3}, not past the removed block at {:.3}",
+        next_hit.distance,
+        marker_shot.hit.distance
+    );
+    ensure!(
+        next_hit.face.is_some() && removed.chunk.is_solid(NEXT_AFTER_REMOVAL),
+        "the ray's next hit {:?} is not an occupied cell entered through a face",
+        next_hit
+    );
+
+    // Undo: write the recorded index back and require the committed bytes.
+    let restored = edited_copy(HILL_WITH_MARKER, chunk, marker, marker_index)?;
+    ensure!(
+        restored.bytes == HILL_WITH_MARKER,
+        "the restored copy is not byte-identical to the committed fixture file"
+    );
+    ensure!(
+        restored.chunk == *chunk,
+        "the restored chunk differs from the original it was removed from"
+    );
+    ensure!(
+        restored.chunk.exposed_faces() == chunk.exposed_faces(),
+        "the restored fixture meshes differently from the original"
+    );
+    let restored_frame = render_mesh(
+        gpu,
+        &Mesh::from_voxel_faces(&restored.chunk.exposed_faces()),
+        view_proj,
+        size,
+    )?;
+    ensure!(
+        restored_frame == *control,
+        "the restored frame is not byte-identical to the control frame"
+    );
+    Ok(RemovalProof {
+        removed: removed.chunk,
+        restored: restored.chunk,
+        marker_index,
+        next_hit,
+        diff,
+        marker_before,
+        removed_frame,
+        restored_frame,
+    })
+}
 /// The four output paths for one run, all derived from the `--out` base.
 struct Outputs {
     /// The unhighlighted control frame, at exactly the `--out` path.
@@ -596,6 +910,10 @@ struct Outputs {
     b: PathBuf,
     /// The frame drawn for the ray that missed.
     miss: PathBuf,
+    /// The frame with the ray-picked cell removed; `--removal` only.
+    removed: PathBuf,
+    /// The frame after the removal was undone; `--removal` only.
+    restored: PathBuf,
 }
 
 fn output_paths(base: &Path) -> Result<Outputs> {
@@ -618,6 +936,8 @@ fn output_paths(base: &Path) -> Result<Outputs> {
         a: sibling("-a"),
         b: sibling("-b"),
         miss: sibling("-miss"),
+        removed: sibling("-removed"),
+        restored: sibling("-restored"),
     })
 }
 
@@ -713,6 +1033,7 @@ mod tests {
         let request = parse_args(std::iter::empty()).unwrap().expect("a request");
         assert_eq!(request.out, PathBuf::from(DEFAULT_OUT));
         assert_eq!(request.size, DEFAULT_SIZE);
+        assert!(!request.removal, "the removal proof must be opt-in");
 
         let request = parse_args(
             ["--out", "a.png", "--size", "320x200"]
@@ -723,6 +1044,13 @@ mod tests {
         .expect("a request");
         assert_eq!(request.out, PathBuf::from("a.png"));
         assert_eq!(request.size, (320, 200));
+
+        let request = parse_args(["--removal"].into_iter().map(String::from))
+            .unwrap()
+            .expect("a request");
+        assert!(request.removal);
+        assert_eq!(request.out, PathBuf::from(DEFAULT_OUT));
+        assert_eq!(request.size, DEFAULT_SIZE);
 
         assert!(
             parse_args(["--help"].into_iter().map(String::from))
@@ -747,6 +1075,8 @@ mod tests {
         assert_eq!(outputs.a, PathBuf::from("target/pick-a.png"));
         assert_eq!(outputs.b, PathBuf::from("target/pick-b.png"));
         assert_eq!(outputs.miss, PathBuf::from("target/pick-miss.png"));
+        assert_eq!(outputs.removed, PathBuf::from("target/pick-removed.png"));
+        assert_eq!(outputs.restored, PathBuf::from("target/pick-restored.png"));
 
         let outputs = output_paths(Path::new("pick")).expect("a path with no directory");
         assert_eq!(outputs.control, PathBuf::from("pick.png"));
@@ -801,5 +1131,184 @@ mod tests {
         for image in &proof.images {
             assert_ne!(image, &proof.control);
         }
+    }
+
+    #[test]
+    fn the_removal_rewrites_exactly_one_byte_and_one_cell() {
+        let pair = FixturePair::load().expect("fixture pair decodes");
+        let chunk = &pair.with_marker;
+        let marker = pair.marker_cell;
+        let removed = edited_copy(HILL_WITH_MARKER, chunk, marker, AIR).expect("an in-memory edit");
+
+        let differing: Vec<usize> = HILL_WITH_MARKER
+            .iter()
+            .zip(&removed.bytes)
+            .enumerate()
+            .filter(|(_, (before, after))| before != after)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            differing,
+            [cell_offset(chunk.dims(), chunk.palette().len(), marker)],
+            "the removal must rewrite the marker cell's index byte and nothing else"
+        );
+        assert_eq!(removed.bytes.len(), HILL_WITH_MARKER.len());
+        assert_eq!(removed.chunk.dims(), chunk.dims());
+        assert_eq!(removed.chunk.palette(), chunk.palette());
+
+        assert_eq!(removed.chunk.index(marker), Some(AIR));
+        assert!(!removed.chunk.is_solid(marker));
+        assert_eq!(removed.chunk.solid_count() + 1, chunk.solid_count());
+        let survivors = all_cells(chunk.dims())
+            .into_iter()
+            .filter(|&cell| cell != marker && removed.chunk.index(cell) != chunk.index(cell))
+            .count();
+        assert_eq!(survivors, 0, "no other cell may change");
+        // The removal really is visible to the mesher, not just to the indices.
+        let before = chunk.exposed_faces();
+        let after = removed.chunk.exposed_faces();
+        assert_ne!(after, before);
+        assert!(
+            before.len() > after.len(),
+            "removing a block can only stop drawing its own faces: {} -> {}",
+            before.len(),
+            after.len()
+        );
+    }
+
+    #[test]
+    fn the_recorded_index_restores_the_committed_fixture() {
+        let pair = FixturePair::load().expect("fixture pair decodes");
+        let chunk = &pair.with_marker;
+        let marker = pair.marker_cell;
+        let index = chunk
+            .index(marker)
+            .expect("the marker cell is inside the chunk");
+
+        let removed = edited_copy(HILL_WITH_MARKER, chunk, marker, AIR).expect("a removal");
+        assert!(!removed.chunk.is_solid(marker));
+
+        let restored = edited_copy(HILL_WITH_MARKER, chunk, marker, index).expect("an undo");
+        assert_eq!(restored.bytes, HILL_WITH_MARKER);
+        assert_eq!(restored.chunk.index(marker), Some(index));
+        assert_eq!(restored.chunk.solid_count(), chunk.solid_count());
+        assert_eq!(restored.chunk, *chunk);
+        assert_eq!(restored.chunk.exposed_faces(), chunk.exposed_faces());
+
+        let original = Mesh::from_voxel_faces(&chunk.exposed_faces());
+        let after = Mesh::from_voxel_faces(&restored.chunk.exposed_faces());
+        assert_eq!(original.vertices, after.vertices);
+        assert_eq!(original.indices, after.indices);
+    }
+
+    #[test]
+    fn the_marker_ray_reaches_the_documented_cell_once_the_marker_is_gone() {
+        let size = DEFAULT_SIZE;
+        let (pair, camera, view_proj) = fixture_camera(size);
+        let shots = choose_shots(
+            &pair.with_marker,
+            pair.marker_cell,
+            &camera,
+            &view_proj,
+            size,
+        )
+        .expect("two visible fixture cells");
+        let marker_shot = shots
+            .iter()
+            .find(|shot| shot.label == "marker")
+            .expect("the marker cell is selectable");
+        assert_eq!(marker_shot.hit.cell, cell_i32(pair.marker_cell));
+
+        let removed = edited_copy(HILL_WITH_MARKER, &pair.with_marker, marker_shot.cell, AIR)
+            .expect("a removal");
+        let next = pick(&removed.chunk, &marker_shot.ray)
+            .expect("the ray reaches the cell behind the marker");
+        assert_eq!(next.cell, cell_i32(NEXT_AFTER_REMOVAL));
+        assert_eq!(next.cell, [7, 5, 7]);
+        assert_eq!(
+            next.face,
+            Some(mesh::FaceDir::PosY),
+            "the grass top behind the marker is entered from above"
+        );
+        assert!(
+            next.distance > marker_shot.hit.distance,
+            "the next hit must be past the removed block: {} vs {}",
+            next.distance,
+            marker_shot.hit.distance
+        );
+        assert!(removed.chunk.is_solid(NEXT_AFTER_REMOVAL));
+        // The unedited fixture still selects the marker cell at the same pixel.
+        assert_eq!(
+            pick(&pair.with_marker, &marker_shot.ray).map(|hit| hit.cell),
+            Some(cell_i32(pair.marker_cell))
+        );
+    }
+
+    #[test]
+    fn the_removal_changes_the_frame_and_the_restore_matches_the_control() {
+        let size = DEFAULT_SIZE;
+        let (pair, camera, view_proj) = fixture_camera(size);
+        let shots = choose_shots(
+            &pair.with_marker,
+            pair.marker_cell,
+            &camera,
+            &view_proj,
+            size,
+        )
+        .expect("two visible fixture cells");
+        let marker_shot = shots
+            .iter()
+            .find(|shot| shot.label == "marker")
+            .expect("the marker cell is selectable");
+
+        let instance = render::create_instance();
+        let Ok(gpu) = pollster::block_on(render::Gpu::init(&instance, None)) else {
+            assert!(
+                !gpu_required(),
+                "LITHICRAFT_REQUIRE_GPU=1 but no wgpu adapter for the {} backend",
+                render::primary_backend_name()
+            );
+            eprintln!(
+                "skipping: no wgpu adapter available for the {} backend",
+                render::primary_backend_name()
+            );
+            return;
+        };
+        assert_eq!(
+            format!("{:?}", gpu.adapter_info.backend),
+            render::primary_backend_name(),
+            "adapter {:?} is not on this platform's primary backend",
+            gpu.adapter_info.name
+        );
+
+        let control = render_mesh(
+            &gpu,
+            &Mesh::from_voxel_faces(&pair.with_marker.exposed_faces()),
+            view_proj,
+            size,
+        )
+        .expect("the control frame");
+        let proof = render_removal(
+            &gpu,
+            &pair.with_marker,
+            marker_shot,
+            &control,
+            view_proj,
+            size,
+        )
+        .expect("the removal and its undo agree with the fixture");
+        println!(
+            "metal: {} px changed by the removal, {} marker px -> 0, {} solid cells -> {}, \
+             restored frame == control ({} bytes)",
+            proof.diff.count,
+            proof.marker_before,
+            pair.with_marker.solid_count(),
+            proof.removed.solid_count(),
+            proof.restored_frame.rgba.len()
+        );
+        assert_ne!(proof.removed_frame, control);
+        assert_eq!(proof.restored_frame, control);
+        assert_eq!(proof.restored, pair.with_marker);
+        assert_eq!(proof.next_hit.cell, cell_i32(NEXT_AFTER_REMOVAL));
     }
 }
