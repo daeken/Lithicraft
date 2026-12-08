@@ -472,7 +472,11 @@ fn json_kind(value: &serde_json::Value) -> &'static str {
     }
 }
 
-fn parse_texture_path(text: String, context: &str) -> Result<TexturePath, TextureError> {
+/// Validate one texture reference and normalize it to an explicit `.png` path.
+///
+/// Shared with [`crate::pack_ui`], which adds a `textures/ui/` prefix check on
+/// top of the same portable-path rules.
+pub(crate) fn parse_texture_path(text: String, context: &str) -> Result<TexturePath, TextureError> {
     if text.is_empty() {
         return Err(TextureError::Schema(format!("{context} must not be empty")));
     }
@@ -572,7 +576,12 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     )
 }
 
-fn read_contained_file(
+/// Read one pack-relative file, bounded and contained.
+///
+/// Shared with [`crate::pack_ui`] so a screen file, its `_ui_defs.json` and a
+/// UI texture go through exactly the same containment and size checks as this
+/// module's item textures.
+pub(crate) fn read_contained_file(
     canonical_root: &Path,
     relative: &str,
     limit: usize,
@@ -628,7 +637,11 @@ fn read_contained_file(
     Ok(bytes)
 }
 
-fn decode_png(bytes: &[u8]) -> Result<TextureImage, TextureError> {
+/// Decode one bounded PNG into RGBA8.
+///
+/// Shared with [`crate::pack_ui`], which uses the same decoder and the same
+/// dimension and decoded-byte limits for `textures/ui/` images.
+pub(crate) fn decode_png(bytes: &[u8]) -> Result<TextureImage, TextureError> {
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(bytes),
         png::Limits {

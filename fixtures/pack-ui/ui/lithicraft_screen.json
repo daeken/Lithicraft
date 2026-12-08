@@ -1,0 +1,52 @@
+{
+  "namespace": "lithicraft",
+  "main": {
+    "type": "panel",
+    "size": ["100%", "100%"],
+    "controls": [
+      {
+        "backdrop": {
+          "type": "image",
+          "size": ["100%", "100%"],
+          "anchor_from": "top_middle",
+          "anchor_to": "top_middle",
+          "texture": "textures/ui/pack_fixture_backdrop"
+        }
+      },
+      {
+        "badge": {
+          "type": "image",
+          "size": [48, 48],
+          "anchor_from": "top_middle",
+          "anchor_to": "top_middle",
+          "offset": [0, 24],
+          "texture": "textures/ui/pack_fixture_badge"
+        }
+      },
+      {
+        "title": {
+          "type": "label",
+          "size": [480, 28],
+          "anchor_from": "top_middle",
+          "anchor_to": "top_middle",
+          "offset": [0, 88],
+          "text": "packui.title",
+          "color": [0.93, 0.95, 0.98],
+          "font_size": "large"
+        }
+      },
+      {
+        "subtitle": {
+          "type": "label",
+          "size": [480, 16],
+          "anchor_from": "bottom_left",
+          "anchor_to": "bottom_left",
+          "offset": [16, -16],
+          "text": "packui.subtitle",
+          "color": [0.64, 0.71, 0.82],
+          "font_size": "small"
+        }
+      }
+    ]
+  }
+}
