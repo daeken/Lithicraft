@@ -398,6 +398,17 @@ fn cell_range(low: f32, high: f32) -> (i32, i32) {
 }
 
 /// Whether `player` at `foot` overlaps any solid cell.
+///
+/// This is the same query [`walk`] uses, exposed so a host can validate a spawn
+/// position: a box that overlaps a solid cell is not a pose the walk model will
+/// ever leave, because every candidate move still overlaps it. Touching a cell
+/// face counts as clear, exactly as it does for a walk. Returns `false` when
+/// `foot` is not finite.
+pub fn fits(grid: &CellGrid, foot: Vec3, player: PlayerBox) -> bool {
+    is_finite(foot) && !overlaps(grid, foot, player)
+}
+
+/// Whether `player` at `foot` overlaps any solid cell.
 fn overlaps(grid: &CellGrid, foot: Vec3, player: PlayerBox) -> bool {
     let (x_first, x_last) = cell_range(foot.x - player.half_width, foot.x + player.half_width);
     let (y_first, y_last) = cell_range(foot.y, foot.y + player.height);
@@ -676,6 +687,32 @@ mod tests {
             PlayerBox::new(DEFAULT_HALF_WIDTH, DEFAULT_HEIGHT),
             Some(PlayerBox::DEFAULT)
         );
+    }
+
+    #[test]
+    fn fits_agrees_with_the_walk_about_a_starting_pose() {
+        let mut grid = grid([4, 2, 4]);
+        wall(&mut grid, [2, 0, 0], 2);
+
+        // Open air and a box flush against the wall face are both clear.
+        assert!(fits(&grid, Vec3::new(0.5, 0.0, 0.5), PlayerBox::DEFAULT));
+        assert!(fits(&grid, Vec3::new(1.7, 0.0, 0.5), PlayerBox::DEFAULT));
+        // The box spans y 0..1.8, so a solid cell at its feet level covers it.
+        assert!(!fits(&grid, Vec3::new(2.5, 0.0, 0.5), PlayerBox::DEFAULT));
+        assert!(!fits(
+            &grid,
+            Vec3::new(f32::NAN, 0.0, 0.5),
+            PlayerBox::DEFAULT
+        ));
+
+        // A walk from a pose that fits can move; from a pose that does not, it
+        // cannot escape the overlap.
+        let free = Vec3::new(1.7, 0.0, 0.5);
+        assert!(!walk_ok(&grid, free, Vec3::new(-0.4, 0.0, 0.0)).is_blocked());
+        let stuck = Vec3::new(2.5, 0.0, 0.5);
+        let outcome = walk_ok(&grid, stuck, Vec3::new(-0.4, 0.0, 0.0));
+        assert_eq!(outcome.position, stuck);
+        assert!(outcome.blocked_x);
     }
 
     #[test]

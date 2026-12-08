@@ -9,7 +9,7 @@ On macOS arm64, run `cargo run --locked`. This draws a synthetic scene, checks f
 
 ## Try the client offline
 
-On macOS arm64, run `cargo run --locked -- --menu`. Select **Play** to open the local synthetic scene, use **WASD** to walk and the **arrow keys** to look, and press **Escape** to return to the menu. This demo has no server connection, collision, or stock game assets.
+On macOS arm64, run `cargo run --locked -- --menu`. Select **Play** to open the local synthetic scene, use **WASD** to walk and the **arrow keys** to look, and press **Escape** to return to the menu. Walking stops at the slabs' side faces; this is horizontal collision only, with no gravity or jumping, and the demo still has no server connection and no stock game assets.
 
 - `cargo run --locked -- --menu --out target/lithicraft-menu.png` captures the title menu offscreen through Metal.
 - `cargo run --locked -- --voxel-fixture` renders [two original voxel fixtures](fixtures/voxel/README.md) that differ by one block and checks the pixel difference.

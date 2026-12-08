@@ -105,7 +105,7 @@ fn main() -> Result<()> {
                 max_frames,
                 ..menu_window::Options::default()
             };
-            menu_window::run(&mesh, options)
+            menu_window::run(&scene, &mesh, options)
         }
         Mode::MenuOffscreen => unreachable!("handled before the scene is built"),
     }

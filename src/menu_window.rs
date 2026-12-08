@@ -14,27 +14,31 @@
 //!   [`Renderer`] as the existing window and PNG paths. It is not a world from
 //!   a server and not a Bedrock session.
 //!
-//! Play enters the scene. There, physical W/A/S/D walk relative to the view and
-//! the arrow keys turn it (left/right yaw, up/down pitch) through the offline
-//! motion model. Escape returns to the menu and releases every held key, and
-//! losing window focus does the same, so a dropped key-up cannot leave the
-//! walker moving. The first time Play is pressed the camera starts at the smoke
-//! camera's eye and direction, so the fixture is framed as it always was;
-//! returning to the menu and playing again resumes the last pose.
+//! Play enters the scene. There, physical W/A/S/D walk relative to the view, the
+//! arrow keys turn it (left/right yaw, up/down pitch) through the offline motion
+//! model, and every step is resolved against a collision grid built from the
+//! same scene data the mesh is drawn from, so a slab that is drawn is a slab
+//! that blocks. The player starts standing on the lowest slab, turned toward the
+//! marker. Escape returns to the menu and releases every held key, and losing
+//! window focus does the same, so a dropped key-up cannot leave the walker
+//! moving; pressing Play again resumes the last pose.
 //!
 //! Settings are applied to the things they name: the field of view becomes the
 //! scene camera's vertical FOV and fullscreen asks the window for borderless
 //! fullscreen, so the labels only claim what the host has actually done. The
-//! motion model has no collision, gravity, jumping or game physics behind it,
-//! and the deterministic tests exercise key mapping, pose and camera math — not
-//! the delivery of physical key events by the windowing system.
+//! collision slice is horizontal only: no gravity, jumping, step-up or floor, so
+//! the walker keeps one height and can walk off a slab edge into the empty space
+//! around the fixture. The marker is drawn but deliberately not solid, and cells
+//! outside the grid are air. The deterministic tests exercise key mapping, pose,
+//! collision and camera math — not the delivery of physical key events by the
+//! windowing system.
 //!
 //! Nothing here opens a socket, reads game assets or imitates Bedrock JSON UI.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::Vec3;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -43,7 +47,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use lithicraft::offline_motion::{EYE_HEIGHT, MAX_STEP_SECONDS, Motion, MoveKey};
+use lithicraft::offline_collision::{
+    CellGrid, DEFAULT_HALF_WIDTH, DEFAULT_HEIGHT, PlayerBox, fits, walk,
+};
+use lithicraft::offline_motion::{MAX_STEP_SECONDS, Motion, MoveKey, WALK_SPEED};
 use lithicraft::ui::paint;
 use lithicraft::ui::{
     Action, InputEvent, Key as UiKey, Menu, MouseButton as UiMouseButton, Options as UiOptions,
@@ -53,6 +60,7 @@ use lithicraft::ui::{
 use crate::menu_renderer::MenuRenderer;
 use crate::mesh::Mesh;
 use crate::render::{self, Camera, Gpu, Renderer};
+use crate::scene::{Marker, Scene as WorldScene};
 
 /// Options for the menu window.
 #[derive(Clone, Debug)]
@@ -75,13 +83,14 @@ impl Default for Options {
 
 /// Opens a window showing the offline menu and blocks the calling thread until
 /// it is closed (or `max_frames` frames have been presented).
-pub fn run(mesh: &Mesh, options: Options) -> Result<()> {
+pub fn run(scene: &WorldScene, mesh: &Mesh, options: Options) -> Result<()> {
     let event_loop = EventLoop::new().context("creating the event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let instance = render::create_instance();
     let mut app = App {
         instance,
         options,
+        scene,
         mesh,
         state: None,
         ticks: 0,
@@ -158,19 +167,203 @@ fn scene_key(key: &Key) -> Option<SceneKey> {
     }
 }
 
-/// The walker starts where `Camera::smoke` puts the eye, facing its target, so
-/// entering the scene does not jump the fixture view.
-fn initial_motion() -> Motion {
-    let camera = Camera::smoke();
-    let offset = camera.target - camera.eye;
+/// How far beyond the player's half width the spawn stands from the slab edge
+/// it uses as a corner, so the whole player box rests on the slab.
+pub const SPAWN_CLEARANCE: f32 = 0.2;
+
+/// The collision world behind the offline Play scene, plus where the player
+/// starts in it.
+///
+/// The grid is derived from the same [`WorldScene`] data [`Mesh::from_scene`]
+/// turns into triangles, so a cell is solid exactly where a drawn slab fills a
+/// whole world cell. Every fixture slab is axis-aligned with whole-number
+/// corners, which is what makes that derivation exact; a slab that does not fit
+/// the lattice is an error instead of a quietly wrong world.
+#[derive(Clone, Debug)]
+pub struct PlayWorld {
+    grid: CellGrid,
+    spawn: Motion,
+}
+
+impl PlayWorld {
+    /// Builds the collision grid and the spawn pose for `scene`.
+    ///
+    /// Only the lattice cells a slab actually fills are solid. Cells below
+    /// `y = 0` are outside the grid, and the grid has no floor of its own: the
+    /// walk is horizontal, so the slab tops are where the player stands, not
+    /// what holds them up.
+    pub fn from_scene(scene: &WorldScene) -> Result<Self> {
+        ensure!(
+            !scene.slabs.is_empty(),
+            "the play scene has no slab to stand on"
+        );
+
+        let mut dims = [0usize; 3];
+        for slab in &scene.slabs {
+            let corners = [
+                slab.min_xz[0],
+                slab.max_xz[0],
+                slab.min_xz[1],
+                slab.max_xz[1],
+                slab.bottom_y,
+                slab.top_y,
+            ];
+            ensure!(
+                corners
+                    .iter()
+                    .all(|value| value.is_finite() && is_whole(*value)),
+                "slab at {:?}..{:?} is not on the whole-cell lattice the collision grid uses",
+                slab.min_xz,
+                slab.max_xz
+            );
+            ensure!(
+                slab.min_xz[0] >= 0.0 && slab.min_xz[1] >= 0.0 && slab.top_y >= 0.0,
+                "slab at {:?}..{:?} starts below the collision grid, which covers y >= 0 only",
+                slab.min_xz,
+                slab.max_xz
+            );
+            ensure!(
+                slab.min_xz[0] < slab.max_xz[0]
+                    && slab.min_xz[1] < slab.max_xz[1]
+                    && slab.bottom_y <= slab.top_y,
+                "slab at {:?}..{:?} is inverted or empty",
+                slab.min_xz,
+                slab.max_xz
+            );
+            dims[0] = dims[0].max(slab.max_xz[0] as usize);
+            dims[1] = dims[1].max(slab.top_y as usize);
+            dims[2] = dims[2].max(slab.max_xz[1] as usize);
+        }
+
+        let mut grid = CellGrid::new(dims).with_context(|| {
+            format!("the scene needs a {dims:?} collision grid, which is out of bounds")
+        })?;
+        for slab in &scene.slabs {
+            let (x0, x1) = (slab.min_xz[0] as usize, slab.max_xz[0] as usize);
+            let (z0, z1) = (slab.min_xz[1] as usize, slab.max_xz[1] as usize);
+            // A slab bottom below the grid is clamped to it: those cells are not
+            // reachable by a walker at this height, and `CellGrid` has no
+            // negative indices.
+            let (y0, y1) = (slab.bottom_y.max(0.0) as usize, slab.top_y as usize);
+            for y in y0..y1 {
+                for z in z0..z1 {
+                    for x in x0..x1 {
+                        ensure!(
+                            grid.set_solid([x, y, z], true),
+                            "cell ({x}, {y}, {z}) is outside the collision grid"
+                        );
+                    }
+                }
+            }
+        }
+
+        let spawn = spawn_motion(scene, &grid)?;
+        Ok(Self { grid, spawn })
+    }
+
+    /// The grid a walk is resolved against.
+    pub fn grid(&self) -> &CellGrid {
+        &self.grid
+    }
+
+    /// The pose Play starts from; the client clones it, so re-entering the
+    /// scene resumes wherever the player left off.
+    pub fn spawn(&self) -> &Motion {
+        &self.spawn
+    }
+}
+
+/// Whether `value` is a finite whole number, so it names a cell boundary.
+fn is_whole(value: f32) -> bool {
+    value.fract() == 0.0
+}
+
+/// Where the player starts: standing on the lowest slab, in the corner of it
+/// farthest from the marker, turned toward the middle of the marker.
+///
+/// The farthest corner is what keeps the spawn clear of a marker standing on
+/// that same slab. The pose has to be legal — [`fits`] — because the walk model
+/// cannot leave a pose that starts inside a solid cell.
+fn spawn_motion(scene: &WorldScene, grid: &CellGrid) -> Result<Motion> {
+    let lowest = scene
+        .slabs
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            a.top_y
+                .total_cmp(&b.top_y)
+                .then(a.min_xz[0].total_cmp(&b.min_xz[0]))
+                .then(a.min_xz[1].total_cmp(&b.min_xz[1]))
+        })
+        .context("the play scene has no slab to stand on")?;
+
+    let inset = DEFAULT_HALF_WIDTH + SPAWN_CLEARANCE;
+    ensure!(
+        lowest.max_xz[0] - lowest.min_xz[0] >= 2.0 * inset
+            && lowest.max_xz[1] - lowest.min_xz[1] >= 2.0 * inset,
+        "the lowest slab is too narrow to stand on"
+    );
+    let corners = [
+        [lowest.min_xz[0] + inset, lowest.min_xz[1] + inset],
+        [lowest.max_xz[0] - inset, lowest.min_xz[1] + inset],
+        [lowest.min_xz[0] + inset, lowest.max_xz[1] - inset],
+        [lowest.max_xz[0] - inset, lowest.max_xz[1] - inset],
+    ];
+    let mut corner = corners[0];
+    let mut farthest = -1.0f32;
+    for candidate in corners {
+        let distance =
+            (candidate[0] - scene.marker.x).powi(2) + (candidate[1] - scene.marker.z).powi(2);
+        if distance > farthest {
+            corner = candidate;
+            farthest = distance;
+        }
+    }
+
+    let feet = Vec3::new(corner[0], lowest.top_y, corner[1]);
+    ensure!(
+        fits(grid, feet, PlayerBox::DEFAULT),
+        "the spawn pose at {feet:?} overlaps a solid cell"
+    );
+    ensure!(
+        !marker_overlaps_player(&scene.marker, feet),
+        "the spawn pose at {feet:?} stands inside the marker"
+    );
+
+    let mut motion =
+        Motion::new(feet).with_context(|| format!("the spawn pose {feet:?} is not finite"))?;
+    let (marker_min, marker_max) = (scene.marker.min(), scene.marker.max());
+    let middle = Vec3::new(
+        scene.marker.x,
+        (marker_min[1] + marker_max[1]) * 0.5,
+        scene.marker.z,
+    );
+    let offset = middle - motion.eye();
     let yaw = (-offset.x).atan2(-offset.z);
     let pitch = offset.y.atan2(offset.x.hypot(offset.z));
-    let mut motion = Motion::new(camera.eye - Vec3::Y * EYE_HEIGHT)
-        .expect("the smoke camera has a finite eye position");
-    motion
-        .set_view(yaw, pitch)
-        .then_some(motion)
-        .expect("the smoke camera has finite view angles")
+    ensure!(
+        motion.set_view(yaw, pitch),
+        "the spawn view angles are not finite"
+    );
+    Ok(motion)
+}
+
+/// Whether the marker's bounding box and the default player box at `foot`
+/// overlap on every axis. Touching a face is not an overlap, the same rule the
+/// walk uses.
+fn marker_overlaps_player(marker: &Marker, foot: Vec3) -> bool {
+    let (min, max) = (marker.min(), marker.max());
+    let player_min = [
+        foot.x - DEFAULT_HALF_WIDTH,
+        foot.y,
+        foot.z - DEFAULT_HALF_WIDTH,
+    ];
+    let player_max = [
+        foot.x + DEFAULT_HALF_WIDTH,
+        foot.y + DEFAULT_HEIGHT,
+        foot.z + DEFAULT_HALF_WIDTH,
+    ];
+    (0..3).all(|axis| min[axis] < player_max[axis] && player_min[axis] < max[axis])
 }
 
 /// Arrow-key look state; positive yaw turns left and positive pitch looks up,
@@ -207,18 +400,22 @@ pub struct Client {
     menu: Menu,
     view: View,
     applied: UiOptions,
+    world: PlayWorld,
     motion: Motion,
     look: LookKeys,
 }
 
 impl Client {
-    /// A client on the title screen for a drawable area of `size`.
-    pub fn new(size: Size) -> Self {
+    /// A client on the title screen for a drawable area of `size`, standing at
+    /// `world`'s spawn ready for Play.
+    pub fn new(size: Size, world: PlayWorld) -> Self {
+        let motion = world.spawn().clone();
         Self {
             menu: Menu::new(size),
             view: View::Menu,
             applied: UiOptions::default(),
-            motion: initial_motion(),
+            world,
+            motion,
             look: LookKeys::default(),
         }
     }
@@ -273,8 +470,11 @@ impl Client {
     /// Advances the offline walker by `delta_seconds`, bounded by the motion
     /// model, and reports whether the pose or view changed.
     ///
-    /// Outside [`View::Scene`], or for a non-finite or negative delta, nothing
-    /// happens and this returns `false`.
+    /// Look happens first, then the walk is resolved against the scene's
+    /// collision grid: a blocked axis leaves the player resting against the face
+    /// that stopped it, and the feet keep their height. Outside [`View::Scene`],
+    /// or for a non-finite or negative delta, nothing happens and this returns
+    /// `false`.
     pub fn advance(&mut self, delta_seconds: f32) -> bool {
         if self.view != View::Scene || !delta_seconds.is_finite() || delta_seconds < 0.0 {
             return false;
@@ -289,7 +489,16 @@ impl Client {
                 pitch_axis * KEYBOARD_LOOK_RATE * delta,
             );
         }
-        self.motion.step(delta);
+        let direction = self.motion.intent().world_direction(self.motion.view());
+        if direction != Vec3::ZERO
+            && let Some(outcome) = walk(
+                self.world.grid(),
+                position,
+                direction * (WALK_SPEED * delta),
+            )
+        {
+            self.motion.set_position(outcome.position);
+        }
         self.motion.view() != view || self.motion.position() != position
     }
 
@@ -394,7 +603,12 @@ struct WindowState {
 }
 
 impl WindowState {
-    fn new(instance: &wgpu::Instance, window: Arc<Window>, mesh: &Mesh) -> Result<Self> {
+    fn new(
+        instance: &wgpu::Instance,
+        window: Arc<Window>,
+        scene_data: &WorldScene,
+        mesh: &Mesh,
+    ) -> Result<Self> {
         let surface = instance
             .create_surface(window.clone())
             .context("creating the window surface")?;
@@ -417,10 +631,13 @@ impl WindowState {
         surface.configure(&gpu.device, &config);
 
         let logical = size.to_logical::<f32>(window.scale_factor());
-        let client = Client::new(Size {
-            width: logical.width,
-            height: logical.height,
-        });
+        let client = Client::new(
+            Size {
+                width: logical.width,
+                height: logical.height,
+            },
+            PlayWorld::from_scene(scene_data)?,
+        );
         let painted = client.menu().scene();
         let image = paint::render_scene(&painted, config.width, config.height);
         let menu = MenuRenderer::new(&gpu, format, &image);
@@ -570,6 +787,9 @@ fn needs_paint(painted: Option<&((u32, u32), Scene)>, size: (u32, u32), scene: &
 struct App<'a> {
     instance: wgpu::Instance,
     options: Options,
+    /// The scene data the mesh was built from; the Play collision grid is
+    /// derived from it rather than from the triangles.
+    scene: &'a WorldScene,
     mesh: &'a Mesh,
     state: Option<WindowState>,
     /// Redraw requests handled, whether or not a frame could be presented.
@@ -587,8 +807,8 @@ fn route(event_loop: &ActiveEventLoop, state: &mut WindowState, event: InputEven
         match after {
             View::Scene => {
                 println!(
-                    "scene: local synthetic scene; W/A/S/D walk, arrow keys look, \
-                     Escape returns to the menu. No network session, no collision."
+                    "scene: local synthetic scene; W/A/S/D walk against the scene's own \
+                     slabs, arrow keys look, Escape returns to the menu. "
                 );
                 state.update_scene_camera();
             }
@@ -683,7 +903,7 @@ impl ApplicationHandler for App<'_> {
                 return;
             }
         };
-        match WindowState::new(&self.instance, window.clone(), self.mesh) {
+        match WindowState::new(&self.instance, window.clone(), self.scene, self.mesh) {
             Ok(state) => {
                 let (image_width, image_height) = state.menu.size();
                 println!(
@@ -824,11 +1044,20 @@ fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFo
 mod tests {
     use super::*;
 
+    /// The collision world of the default smoke scene, which is what `--menu`
+    /// plays.
+    fn world() -> PlayWorld {
+        PlayWorld::from_scene(&WorldScene::default_smoke()).expect("the smoke scene is playable")
+    }
+
     fn client() -> Client {
-        Client::new(Size {
-            width: 960.0,
-            height: 540.0,
-        })
+        Client::new(
+            Size {
+                width: 960.0,
+                height: 540.0,
+            },
+            world(),
+        )
     }
 
     fn press(client: &mut Client, key: UiKey) -> Option<Command> {
@@ -995,15 +1224,28 @@ mod tests {
     }
 
     #[test]
-    fn the_camera_starts_at_the_smoke_view_and_uses_the_applied_field_of_view() {
+    fn play_starts_on_the_lowest_slab_turned_toward_the_marker() {
         let mut client = client();
         let camera = client.camera();
         assert_eq!(camera.fov_y_degrees, 70.0);
-        assert!((camera.eye - Camera::smoke().eye).length() <= 1.0e-5);
-        let smoke = Camera::smoke();
-        let smoke_direction = (smoke.target - smoke.eye).normalize();
-        assert!((camera.target - camera.eye - smoke_direction).length() <= 1.0e-5);
         assert_eq!(camera.up, Vec3::Y);
+
+        // The lowest slab's top is y = 0; the spawn is inset from its corner
+        // farthest from the marker, with the eye one eye height up.
+        let feet = client.motion().position();
+        assert_eq!(feet, Vec3::new(0.5, 0.0, 0.5));
+        assert!(
+            (camera.eye - (feet + Vec3::Y * lithicraft::offline_motion::EYE_HEIGHT)).length()
+                <= 1.0e-6
+        );
+        assert!((camera.eye - Camera::smoke().eye).length() > 1.0);
+
+        // It faces the middle of the marker, not the old smoke target.
+        let marker = WorldScene::default_smoke().marker;
+        let (min, max) = (marker.min(), marker.max());
+        let middle = Vec3::new(marker.x, (min[1] + max[1]) * 0.5, marker.z);
+        let direction = (camera.target - camera.eye).normalize();
+        assert!((direction - (middle - camera.eye).normalize()).length() <= 1.0e-5);
 
         // The field of view comes from the settings the host applied through
         // the same menu flow the window uses, and leaves the pose alone.
@@ -1012,7 +1254,7 @@ mod tests {
         press(&mut client, UiKey::Down);
         press(&mut client, UiKey::Right);
         assert_eq!(client.camera().fov_y_degrees, 80.0);
-        assert!((client.camera().eye - Camera::smoke().eye).length() <= 1.0e-5);
+        assert_eq!(client.camera().eye, camera.eye);
     }
 
     #[test]
@@ -1080,6 +1322,196 @@ mod tests {
         assert_eq!(after.fov_y_degrees, before.fov_y_degrees);
         let direction = |camera: Camera| (camera.target - camera.eye).normalize();
         assert!((direction(after) - direction(before)).length() <= 1.0e-5);
+    }
+
+    #[test]
+    fn the_collision_grid_is_the_drawn_slab_geometry() {
+        let world = world();
+        let grid = world.grid();
+        assert_eq!(grid.dims(), [32, 4, 32]);
+        assert_eq!(grid.solid_count(), 1792, "16 * 16 * (2 + 1 + 4) cells");
+
+        // The tallest slab fills four cells, the terraces fill fewer, and the
+        // lowest slab's top is at y = 0 so it contributes no cell at all.
+        assert!(grid.is_solid([16, 0, 0]) && grid.is_solid([16, 1, 0]));
+        assert!(!grid.is_solid([16, 2, 0]));
+        assert!(grid.is_solid([0, 0, 16]) && !grid.is_solid([0, 1, 16]));
+        assert!(grid.is_solid([24, 3, 24]));
+        assert!(!grid.is_solid([0, 0, 0]));
+
+        // Every solid cell lies under the top of a slab drawn over it, so the
+        // grid cannot grow a wall the picture does not show.
+        let scene = WorldScene::default_smoke();
+        for y in 0..grid.dims()[1] {
+            for z in 0..grid.dims()[2] {
+                for x in 0..grid.dims()[0] {
+                    if !grid.is_solid([x, y, z]) {
+                        continue;
+                    }
+                    let covering = scene.slabs.iter().any(|slab| {
+                        slab.contains_xz(x as f32 + 0.5, z as f32 + 0.5)
+                            && slab.top_y >= y as f32 + 1.0
+                    });
+                    assert!(
+                        covering,
+                        "cell ({x}, {y}, {z}) is solid with no drawn slab over it"
+                    );
+                }
+            }
+        }
+
+        // Moving the marker moves no slab, so it changes no solid cell.
+        let moved = PlayWorld::from_scene(&WorldScene::moved_marker_fixture()).expect("playable");
+        assert_eq!(moved.grid(), grid);
+    }
+
+    #[test]
+    fn the_marker_is_decorative_and_never_part_of_the_collision_grid() {
+        for scene in [
+            WorldScene::default_smoke(),
+            WorldScene::moved_marker_fixture(),
+        ] {
+            let world = PlayWorld::from_scene(&scene).expect("the fixture is playable");
+            let grid = world.grid();
+            let (min, max) = (scene.marker.min(), scene.marker.max());
+            let mut cells = 0;
+            for y in (min[1].floor() as i32).max(0)..=max[1].floor() as i32 {
+                for z in (min[2].floor() as i32).max(0)..=max[2].floor() as i32 {
+                    for x in (min[0].floor() as i32).max(0)..=max[0].floor() as i32 {
+                        let corner = [x as f32, y as f32, z as f32];
+                        let inside = (0..3)
+                            .all(|axis| corner[axis] + 1.0 > min[axis] && corner[axis] < max[axis]);
+                        if !inside {
+                            continue;
+                        }
+                        cells += 1;
+                        assert!(
+                            !grid.is_solid([x as usize, y as usize, z as usize]),
+                            "the marker is drawn, not solid, but cell ({x}, {y}, {z}) is"
+                        );
+                    }
+                }
+            }
+            assert!(
+                cells > 0,
+                "the marker must overlap a cell for this check to mean anything"
+            );
+        }
+    }
+
+    #[test]
+    fn the_spawn_stands_on_the_lowest_slab_clear_of_the_marker() {
+        // `overhead` says whether the marker hangs above the player's reachable
+        // band. The player's height never changes, so the default marker cannot
+        // be touched at all; the moved marker stands at head height, which is
+        // why the spawn keeps its distance from the footprint instead.
+        for (scene, overhead) in [
+            (WorldScene::default_smoke(), true),
+            (WorldScene::moved_marker_fixture(), false),
+        ] {
+            let world = PlayWorld::from_scene(&scene).expect("the fixture is playable");
+            let feet = world.spawn().position();
+            let lowest = scene
+                .slabs
+                .iter()
+                .map(|slab| slab.top_y)
+                .fold(f32::INFINITY, f32::min);
+            assert_eq!(feet.y, lowest, "the feet stand on the lowest slab top");
+            assert!(
+                fits(world.grid(), feet, PlayerBox::DEFAULT),
+                "the spawn must be a pose the walk can start from"
+            );
+            assert!(!marker_overlaps_player(&scene.marker, feet));
+
+            // Both fixtures share the slabs, so the same corner wins: farthest
+            // from the marker, inset by the half width plus the clearance.
+            assert_eq!((feet.x, feet.z), (0.5, 0.5));
+            let slab = scene
+                .slabs
+                .iter()
+                .find(|slab| slab.contains_xz(feet.x, feet.z))
+                .expect("the spawn stands on a slab");
+            assert_eq!(slab.top_y, lowest);
+            assert!(
+                world.spawn().view().pitch() > 0.0,
+                "the marker is above the eye"
+            );
+            assert_eq!(
+                scene.marker.min()[1] >= feet.y + DEFAULT_HEIGHT,
+                overhead,
+                "the marker's height decides whether it is reachable at all"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scene_off_the_cell_lattice_is_refused() {
+        let mut scene = WorldScene::default_smoke();
+        scene.slabs[0].min_xz[0] = 0.5;
+        let error = PlayWorld::from_scene(&scene).expect_err("half cells are unsupported");
+        assert!(
+            format!("{error:#}").contains("whole-cell lattice"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn walking_stops_at_the_slab_wall_instead_of_passing_through_it() {
+        use std::f32::consts::FRAC_PI_2;
+
+        let mut client = entering_scene();
+        // Look toward +X: the raised slab's side face is the plane x = 16.
+        assert!(client.motion.set_view(-FRAC_PI_2, 0.0));
+        assert!(client.scene_key(SceneKey::Forward, true));
+        let contact = 16.0 - DEFAULT_HALF_WIDTH;
+        for step in 0..24 {
+            client.advance(MAX_STEP_SECONDS);
+            let position = client.motion().position();
+            assert!(
+                position.x <= contact + 1.0e-3,
+                "step {step} walked into the slab: {position:?}"
+            );
+        }
+        let feet = client.motion().position();
+        assert!(
+            (feet.x - contact).abs() <= 1.0e-3,
+            "rests against the wall at {feet:?}"
+        );
+        assert!((feet.z - 0.5).abs() <= 1.0e-6, "the walk stays on its axis");
+        assert_eq!(feet.y, 0.0, "the feet keep their height");
+    }
+
+    #[test]
+    fn a_blocked_axis_slides_along_the_wall() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+
+        let mut client = entering_scene();
+        assert!(client.motion.set_view(-FRAC_PI_2, 0.0));
+        assert!(client.scene_key(SceneKey::Forward, true));
+        for _ in 0..20 {
+            client.advance(MAX_STEP_SECONDS);
+        }
+        let stalled = client.motion().position();
+        assert!(
+            (stalled.x - 15.7).abs() <= 1.0e-3,
+            "reaches the wall: {stalled:?}"
+        );
+
+        // Face the diagonal between +X and +Z: X is blocked, Z keeps going.
+        assert!(client.motion.set_view(-FRAC_PI_2 - FRAC_PI_4, 0.0));
+        for _ in 0..4 {
+            client.advance(MAX_STEP_SECONDS);
+        }
+        let slid = client.motion().position();
+        assert!(
+            (slid.x - stalled.x).abs() <= 1.0e-3,
+            "the blocked axis must not move: {slid:?}"
+        );
+        assert!(
+            slid.z - stalled.z > 2.0,
+            "the free axis must keep moving: {slid:?}"
+        );
+        assert!(slid.x <= 15.7 + 1.0e-3, "never inside the slab: {slid:?}");
     }
 
     #[test]
@@ -1173,7 +1605,7 @@ mod tests {
     fn metal_walking_changes_the_rendered_fixture() -> Result<()> {
         let instance = render::create_instance();
         let gpu = pollster::block_on(Gpu::init(&instance, None))?;
-        let scene = crate::scene::Scene::default_smoke();
+        let scene = WorldScene::default_smoke();
         let mesh = Mesh::from_scene(&scene);
         let mut client = entering_scene();
         let (width, height) = (960u32, 540u32);
@@ -1186,9 +1618,20 @@ mod tests {
         );
         let before = render::render_offscreen(&gpu, &mut renderer, width, height)?;
 
+        // Six bounded steps from the spawn: the walk is diagonal and open in
+        // that direction, so this is a walk, not an immediate stop.
+        let start = client.motion().position();
         client.scene_key(SceneKey::Forward, true);
-        assert!(client.advance(MAX_STEP_SECONDS));
+        for _ in 0..6 {
+            assert!(client.advance(MAX_STEP_SECONDS));
+        }
         client.scene_key(SceneKey::Forward, false);
+        let walked = (client.motion().position() - start).length();
+        assert!(
+            walked > 4.0,
+            "the walk has to reach new ground, got {walked}"
+        );
+        assert_eq!(client.motion().position().y, start.y);
         renderer.set_view_proj(&gpu.queue, client.camera().view_proj(aspect));
         let after = render::render_offscreen(&gpu, &mut renderer, width, height)?;
 
@@ -1200,7 +1643,7 @@ mod tests {
             .zip(after.rgba.as_chunks::<4>().0.iter())
             .filter(|(a, b)| a != b)
             .count();
-        println!("metal: {changed} pixels changed after one bounded walk step");
+        println!("metal: {changed} pixels changed after {walked} units of walking");
         assert!(changed > 10_000, "walking should move the fixture image");
         Ok(())
     }
