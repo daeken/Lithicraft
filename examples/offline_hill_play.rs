@@ -1,0 +1,1966 @@
+//! Opt-in playable LXVB hill: walk it, look around, remove one block, undo it.
+//!
+//! This example is the first host of [`crate::offline_hill::OfflineHill`]. It is
+//! deliberately separate from the client binary: `src/main.rs`, the offline
+//! menu, `--voxel-fixture`, `--pack-ui` and the default render path are
+//! unchanged, and nothing here is reachable unless you build this example.
+//!
+//! ```text
+//! cargo run --locked --example offline_hill_play
+//! cargo run --locked --example offline_hill_play -- --out target/hill.png
+//! ```
+//!
+//! # What it reuses, and what it adds
+//!
+//! The hill, its committed revision, the exact undo and the one-outstanding
+//! removal rule all come from [`crate::offline_hill`]. Walking, looking, the
+//! player box and the collision grid come from `lithicraft::offline_motion`,
+//! `lithicraft::offline_collision` and `lithicraft::offline_grounding`. The
+//! renderer is `src/render.rs`, unchanged: this file only owns the window, the
+//! input mapping and the per-frame order of `walk`, `sweep` and the hill's own
+//! edits. It draws through the same [`Renderer`], pipeline and shader as every
+//! other Lithicraft path, and it re-uploads geometry only when the committed
+//! revision or the highlighted face changed ([`Play::mesh_key`]).
+//!
+//! # Controls
+//!
+//! | Input | Action |
+//! | --- | --- |
+//! | **W/A/S/D** | walk (collides with the live grid) |
+//! | **arrow keys** | look |
+//! | hold **left mouse** and drag | look; the pointer is never captured or hidden |
+//! | **Space** | jump once from the cell you are standing on |
+//! | **R** | remove the block the centre ray enters, within 6 units |
+//! | **U** | undo that removal, if the player box does not overlap the cell |
+//! | **T** | respawn on the hill's deterministic supported pose |
+//! | **Escape** | quit |
+//!
+//! `R`, `U`, `T` and `Space` act on the press, not on the repeat: holding a key
+//! down does nothing more, and losing focus drops every held key and the drag.
+//!
+//! # Where you start
+//!
+//! [`OfflineHill::spawn`] puts the player on top of the marker block. That is the
+//! right pose for a respawn — it is supported and it survives the marker being
+//! removed — but it is a poor place to start editing from, because the marker is
+//! then directly underfoot and the centre ray never enters it. [`initial_pose`]
+//! therefore derives a different start: the first supported pose beside the
+//! marker, in a fixed direction order, whose eye can see the marker's centre
+//! within [`REACH`]. It is computed from the loaded fixture rather than written
+//! down as numbers, and a test proves the first **R** at that pose empties the
+//! marker cell. Respawns still use the hill's own spawn.
+//!
+//! # What this is not
+//!
+//! No placement, no block registry, no undo stack, no saved world and no
+//! persistence: at most one removal exists at a time and quitting discards it.
+//! No networking, no stock game assets and no compatibility claim — `LXVB`, the
+//! reach, the player box, gravity and the jump are this project's prototype
+//! numbers, not Bedrock behaviour.
+
+#![forbid(unsafe_code)]
+
+// The model and its dependencies are binary-private modules of the client, so
+// the example path-includes the very same files the binary compiles. Nothing is
+// copied: an edit to `offline_hill.rs` changes both hosts.
+// The client modules below are shared with the binary, which uses all of them;
+// this example needs only part, so dead code there is not a defect here.
+// `offline_hill` and `voxel_pick` already allow dead code for their unwired
+// binary callers, so they need no outer allow.
+#[allow(dead_code)]
+#[path = "../src/mesh.rs"]
+mod mesh;
+#[path = "../src/offline_hill.rs"]
+mod offline_hill;
+#[allow(dead_code)]
+#[path = "../src/pixels.rs"]
+mod pixels;
+#[allow(dead_code)]
+#[path = "../src/render.rs"]
+mod render;
+#[allow(dead_code)]
+#[path = "../src/scene.rs"]
+mod scene;
+#[allow(dead_code)]
+#[path = "../src/voxel_fixture.rs"]
+mod voxel_fixture;
+#[path = "../src/voxel_pick.rs"]
+mod voxel_pick;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result, ensure};
+use glam::Vec3;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Window, WindowId};
+
+use lithicraft::offline_collision::{PlayerBox, fits, walk};
+use lithicraft::offline_grounding::{grounded, sweep};
+use lithicraft::offline_motion::{
+    EYE_HEIGHT, MAX_STEP_SECONDS, Motion, MoveKey, ViewAngles, WALK_SPEED,
+};
+
+use crate::mesh::{FaceDir, Mesh, VoxelFace};
+use crate::offline_hill::{EditError, OfflineHill, REACH, Removal, Restore};
+use crate::render::{Camera, Gpu, Renderer};
+use crate::voxel_fixture::{Cell, FixturePair};
+
+/// How fast the arrow keys turn the view, in radians per second.
+const LOOK_KEY_RATE: f32 = 1.8;
+
+/// Radians of view rotation per pixel of drag.
+const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0025;
+
+/// Largest rotation one drag sample may apply, so a jumpy pointer cannot spin
+/// the view in a single event.
+const MAX_MOUSE_LOOK_PER_SAMPLE: f32 = 0.25;
+
+/// Downward acceleration, in world units per second squared.
+///
+/// The same prototype numbers the offline Play fixture uses, chosen so a
+/// one-cell drop reads clearly and one frame of falling always fits one
+/// [`sweep`] call.
+const GRAVITY: f32 = 24.0;
+
+/// Terminal falling speed, in world units per second.
+const MAX_FALL_SPEED: f32 = 4.0;
+
+/// Upward speed a jump starts with, in world units per second.
+const JUMP_SPEED: f32 = 4.0;
+
+/// How far below the lowest cell a fall has to go before the player is put back
+/// on the hill, in world units.
+const FALL_RESET_DEPTH: f32 = 4.0;
+
+/// Colour of the highlighted face of the cell the centre ray enters.
+const HIGHLIGHT_COLOR: [f32; 4] = [1.0, 0.86, 0.12, 1.0];
+
+/// How far the highlight quad is pushed out of its own face, so it wins the
+/// depth test against the coplanar block face instead of z-fighting with it.
+const HIGHLIGHT_OFFSET: f32 = 0.02;
+
+/// The player box every check in this example uses.
+const PLAYER: PlayerBox = PlayerBox::DEFAULT;
+
+// One frame of walking and one frame of falling each have to fit the bounded
+// step their helper allows, so neither call can silently shorten a frame.
+const _: () = assert!(WALK_SPEED > 0.0 && WALK_SPEED * MAX_STEP_SECONDS <= 1.0);
+const _: () = assert!(MAX_FALL_SPEED > 0.0 && MAX_FALL_SPEED * MAX_STEP_SECONDS <= 1.0);
+const _: () = assert!(JUMP_SPEED > 0.0 && JUMP_SPEED * MAX_STEP_SECONDS <= 1.0);
+const _: () = assert!(GRAVITY > 0.0 && FALL_RESET_DEPTH > 0.0);
+const _: () = assert!(MAX_MOUSE_LOOK_PER_SAMPLE > 0.0 && MOUSE_LOOK_RADIANS_PER_PIXEL > 0.0);
+const _: () = assert!(HIGHLIGHT_OFFSET > 0.0 && HIGHLIGHT_OFFSET < 0.25);
+
+/// Everything one key press can ask the session to do.
+///
+/// Movement and looking are held; the rest act once per press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Forward,
+    Back,
+    Left,
+    Right,
+    LookLeft,
+    LookRight,
+    LookUp,
+    LookDown,
+    Jump,
+    Remove,
+    Undo,
+    Respawn,
+}
+
+impl Action {
+    /// Every action, in a fixed order, so the held-key set is a plain array.
+    const ALL: [Self; 12] = [
+        Self::Forward,
+        Self::Back,
+        Self::Left,
+        Self::Right,
+        Self::LookLeft,
+        Self::LookRight,
+        Self::LookUp,
+        Self::LookDown,
+        Self::Jump,
+        Self::Remove,
+        Self::Undo,
+        Self::Respawn,
+    ];
+
+    /// Index into the held-key array.
+    fn index(self) -> usize {
+        match self {
+            Self::Forward => 0,
+            Self::Back => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+            Self::LookLeft => 4,
+            Self::LookRight => 5,
+            Self::LookUp => 6,
+            Self::LookDown => 7,
+            Self::Jump => 8,
+            Self::Remove => 9,
+            Self::Undo => 10,
+            Self::Respawn => 11,
+        }
+    }
+
+    /// The movement key this action holds down, if it is one.
+    fn move_key(self) -> Option<MoveKey> {
+        match self {
+            Self::Forward => Some(MoveKey::Forward),
+            Self::Back => Some(MoveKey::Back),
+            Self::Left => Some(MoveKey::Left),
+            Self::Right => Some(MoveKey::Right),
+            _ => None,
+        }
+    }
+}
+
+/// The action a winit key means, if this example routes it.
+///
+/// The mapping reads the logical key, so it follows the layout the system
+/// reports: the key labelled W walks forward whatever position it sits in.
+fn action_for(key: &Key) -> Option<Action> {
+    match key {
+        Key::Character(text) => {
+            let text = text.as_str();
+            if text.eq_ignore_ascii_case("w") {
+                Some(Action::Forward)
+            } else if text.eq_ignore_ascii_case("s") {
+                Some(Action::Back)
+            } else if text.eq_ignore_ascii_case("a") {
+                Some(Action::Left)
+            } else if text.eq_ignore_ascii_case("d") {
+                Some(Action::Right)
+            } else if text.eq_ignore_ascii_case("r") {
+                Some(Action::Remove)
+            } else if text.eq_ignore_ascii_case("u") {
+                Some(Action::Undo)
+            } else if text.eq_ignore_ascii_case("t") {
+                Some(Action::Respawn)
+            } else {
+                None
+            }
+        }
+        Key::Named(NamedKey::ArrowLeft) => Some(Action::LookLeft),
+        Key::Named(NamedKey::ArrowRight) => Some(Action::LookRight),
+        Key::Named(NamedKey::ArrowUp) => Some(Action::LookUp),
+        Key::Named(NamedKey::ArrowDown) => Some(Action::LookDown),
+        Key::Named(NamedKey::Space) => Some(Action::Jump),
+        _ => None,
+    }
+}
+
+/// The view angles that point from `eye` at `target`, if both are usable.
+///
+/// [`ViewAngles::forward`] is `(-sin yaw cos pitch, sin pitch, -cos yaw cos
+/// pitch)`, so the inverse is a pitch from the vertical component and a yaw from
+/// the two horizontal ones. A zero-length or non-finite difference has no
+/// direction and returns `None` rather than an arbitrary angle.
+fn look_towards(eye: Vec3, target: Vec3) -> Option<ViewAngles> {
+    let offset = target - eye;
+    let length = offset.length();
+    if !(length.is_finite() && length > 0.0) {
+        return None;
+    }
+    let direction = offset / length;
+    let pitch = direction.y.clamp(-1.0, 1.0).asin();
+    let yaw = (-direction.x).atan2(-direction.z);
+    ViewAngles::new(yaw, pitch)
+}
+
+/// The supported pose this example starts from: beside the marker, looking at it.
+///
+/// The four horizontal neighbours of `marker` are tried in a fixed order, each
+/// as "feet in the middle of that cell, at the marker's own height". The first
+/// one whose box [`fits`], that is [`grounded`], and whose eye can pick the
+/// marker cell within [`REACH`] wins. Nothing is hard-coded: the pose is derived
+/// from the loaded hill, so it follows the fixture if the fixture moves.
+///
+/// Returns `None` if the fixture has no such pose, which would mean the marker is
+/// not visible from the ground it stands on.
+pub fn initial_pose(hill: &OfflineHill, marker: Cell) -> Option<(Vec3, ViewAngles)> {
+    let (x, y, z) = (marker[0], marker[1], marker[2]);
+    let centre = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+    let sides = [
+        (x.checked_sub(1)?, z),
+        (x.checked_add(1)?, z),
+        (x, z.checked_sub(1)?),
+        (x, z.checked_add(1)?),
+    ];
+    for (side_x, side_z) in sides {
+        let feet = Vec3::new(side_x as f32 + 0.5, y as f32, side_z as f32 + 0.5);
+        if !fits(hill.grid(), feet, PLAYER) || !grounded(hill.grid(), feet, PLAYER) {
+            continue;
+        }
+        let eye = feet + Vec3::Y * EYE_HEIGHT;
+        let Some(view) = look_towards(eye, centre) else {
+            continue;
+        };
+        let Ok(Some(hit)) = hill.pick_from(eye, view.forward()) else {
+            continue;
+        };
+        let Some(cell) = cell_of_hit(hit.cell) else {
+            continue;
+        };
+        if cell == marker && hit.distance <= REACH {
+            return Some((feet, view));
+        }
+    }
+    None
+}
+
+/// A picked cell as a fixture cell, or `None` when it is outside the world.
+fn cell_of_hit(cell: [i32; 3]) -> Option<Cell> {
+    Some([
+        usize::try_from(cell[0]).ok()?,
+        usize::try_from(cell[1]).ok()?,
+        usize::try_from(cell[2]).ok()?,
+    ])
+}
+
+/// The cell and face the centre ray currently enters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highlight {
+    /// The picked cell in the picker's integer space, like [`Hit::cell`].
+    pub cell: [i32; 3],
+    pub face: FaceDir,
+}
+
+/// What the renderer was last given, so a still frame uploads nothing.
+///
+/// The revision counter moves on every committed edit, including an undo that
+/// returns the world to an identical state, so this is exact rather than a guess
+/// about geometry: the face is here because a highlight can change cell or face
+/// while the revision stays the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshKey {
+    revision: u64,
+    highlight: Option<Highlight>,
+}
+
+/// The outcome of the last edit, for the host to print.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EditStatus {
+    /// A cell was emptied.
+    Removed { cell: Cell, index: u8 },
+    /// The outstanding removal was undone.
+    Restored { cell: Cell, index: u8 },
+    /// An edit or pick was refused; nothing changed.
+    Refused(EditError),
+    /// The player was put back on the hill's own spawn pose.
+    Respawned { feet: Vec3 },
+}
+
+impl EditStatus {
+    /// One line for the host to print, including the hill's new solid count.
+    pub fn describe(self, solid_count: usize) -> String {
+        match self {
+            Self::Removed { cell, index } => format!(
+                "removed {:?} (palette index {index}); {solid_count} solid cells left, press U to undo",
+                cell
+            ),
+            Self::Restored { cell, index } => format!(
+                "restored {:?} exactly (palette index {index}); {solid_count} solid cells",
+                cell
+            ),
+            Self::Refused(error) => format!("refused: {error}"),
+            Self::Respawned { feet } => {
+                format!("respawned at {feet:?}; {solid_count} solid cells")
+            }
+        }
+    }
+}
+
+/// The playable session: the hill, where the player is, and what is held.
+///
+/// Everything here is deterministic and free of clocks, GPUs and windows, so the
+/// tests drive the same session the window does; the window only supplies
+/// [`Play::advance`] deltas, key transitions and cursor samples.
+pub struct Play {
+    hill: OfflineHill,
+    motion: Motion,
+    /// The fixture's marker cell, which the initial pose is derived around.
+    marker: Cell,
+    /// The pose [`Play`] starts from, kept so a test or host can return to it.
+    initial: (Vec3, ViewAngles),
+    /// Vertical speed: positive is rising, negative is falling.
+    vertical_speed: f32,
+    /// Moves once per committed edit, so the mesh key can tell an undo from the
+    /// identical earlier revision.
+    revision: u64,
+    /// Every action currently held, indexed by [`Action::index`].
+    held: [bool; Action::ALL.len()],
+    /// The last cursor position while the left button drags the view.
+    drag: Option<(f64, f64)>,
+    status: Option<EditStatus>,
+}
+
+impl Play {
+    /// Loads the bundled hill and stands beside the marker looking at it.
+    ///
+    /// Fails rather than guessing if the fixture does not decode, if its marker
+    /// is missing, or if no supported pose beside the marker can see it.
+    pub fn new() -> Result<Self> {
+        let hill = OfflineHill::load().context("loading the bundled LXVB hill")?;
+        let pair = FixturePair::load().context("loading the bundled fixture pair")?;
+        let marker = pair.marker_cell;
+        ensure!(
+            hill.index(marker) == Some(pair.marker_index()),
+            "the hill's marker cell {marker:?} does not hold the fixture's marker index"
+        );
+        let (feet, view) = initial_pose(&hill, marker).with_context(|| {
+            format!(
+                "no supported pose beside the marker {marker:?} can see it within {REACH} units"
+            )
+        })?;
+        let mut motion = Motion::new(feet).context("the initial pose is not finite")?;
+        ensure!(
+            motion.set_view(view.yaw(), view.pitch()),
+            "the initial view angles were rejected"
+        );
+        Ok(Self {
+            hill,
+            motion,
+            marker,
+            initial: (feet, view),
+            vertical_speed: 0.0,
+            revision: 0,
+            held: [false; Action::ALL.len()],
+            drag: None,
+            status: None,
+        })
+    }
+
+    /// The world model, including the live collision grid and mesh.
+    pub fn hill(&self) -> &OfflineHill {
+        &self.hill
+    }
+
+    /// The fixture cell the initial pose is derived around.
+    pub fn marker(&self) -> Cell {
+        self.marker
+    }
+
+    /// The pose the session starts from: feet and view.
+    pub fn start_pose(&self) -> (Vec3, ViewAngles) {
+        self.initial
+    }
+
+    /// The player's feet.
+    pub fn feet(&self) -> Vec3 {
+        self.motion.position()
+    }
+
+    /// The player's eye.
+    pub fn eye(&self) -> Vec3 {
+        self.motion.eye()
+    }
+
+    /// The current view angles.
+    pub fn view(&self) -> ViewAngles {
+        self.motion.view()
+    }
+
+    /// The last edit outcome, taking it so each one is reported once.
+    pub fn take_status(&mut self) -> Option<EditStatus> {
+        self.status.take()
+    }
+
+    /// Whether a key-driven action is currently held.
+    pub fn is_held(&self, action: Action) -> bool {
+        self.held[action.index()]
+    }
+
+    /// Whether the player box is standing on the live grid.
+    pub fn is_grounded(&self) -> bool {
+        grounded(self.hill.grid(), self.feet(), PLAYER)
+    }
+
+    /// A camera at the player's eye, looking where the view angles point.
+    pub fn camera(&self) -> Camera {
+        let frame = self.motion.view_frame();
+        Camera {
+            eye: frame.eye,
+            target: frame.target,
+            up: frame.up,
+            fov_y_degrees: 70.0,
+            z_near: 0.1,
+            z_far: 100.0,
+        }
+    }
+
+    /// Sets the view directly, for a host or a test that needs a known aim.
+    pub fn set_view(&mut self, yaw: f32, pitch: f32) -> bool {
+        self.motion.set_view(yaw, pitch)
+    }
+
+    /// Moves the player to `feet` and forgets any vertical speed.
+    ///
+    /// This is a host hook — respawn uses it — and it does not check that the
+    /// pose fits. Use [`Play::respawn`] to get back to a supported pose.
+    pub fn place(&mut self, feet: Vec3) -> bool {
+        let placed = self.motion.set_position(feet);
+        if placed {
+            self.vertical_speed = 0.0;
+        }
+        placed
+    }
+
+    /// One key transition.
+    ///
+    /// A held key that is pressed again — which is what an operating system's
+    /// key repeat looks like — is not a new press, so `R`, `U`, `T` and `Space`
+    /// act once per physical press. Movement and looking are held states and
+    /// keep working until released.
+    pub fn on_key(&mut self, action: Action, pressed: bool) {
+        let slot = &mut self.held[action.index()];
+        if *slot == pressed {
+            return;
+        }
+        *slot = pressed;
+        if let Some(key) = action.move_key() {
+            self.motion.set_held(key, pressed);
+        }
+        if !pressed {
+            return;
+        }
+        match action {
+            Action::Jump => {
+                if self.is_grounded() {
+                    self.vertical_speed = JUMP_SPEED;
+                }
+            }
+            Action::Remove => {
+                let _ = self.remove();
+            }
+            Action::Undo => {
+                let _ = self.undo();
+            }
+            Action::Respawn => self.respawn(),
+            _ => {}
+        }
+    }
+
+    /// Starts a drag-look at `(x, y)`; the pointer stays visible and unlocked.
+    pub fn drag_start(&mut self, x: f64, y: f64) {
+        if x.is_finite() && y.is_finite() {
+            self.drag = Some((x, y));
+        }
+    }
+
+    /// Turns the view by one bounded sample of the drag from the last position.
+    pub fn drag_move(&mut self, x: f64, y: f64) {
+        let Some((last_x, last_y)) = self.drag else {
+            return;
+        };
+        if !(x.is_finite() && y.is_finite()) {
+            return;
+        }
+        self.drag = Some((x, y));
+        let yaw = self.bounded_look(x - last_x);
+        let pitch = self.bounded_look(y - last_y);
+        // A drag to the right turns right, which is a negative yaw in this
+        // basis, and a drag down looks down.
+        self.motion.look(-yaw, -pitch);
+    }
+
+    /// Ends the drag: later cursor motion turns nothing until a new one starts.
+    pub fn drag_end(&mut self) {
+        self.drag = None;
+    }
+
+    /// One drag sample's rotation, in radians, bounded per sample.
+    fn bounded_look(&self, pixels: f64) -> f32 {
+        let radians = (pixels as f32) * MOUSE_LOOK_RADIANS_PER_PIXEL;
+        radians.clamp(-MAX_MOUSE_LOOK_PER_SAMPLE, MAX_MOUSE_LOOK_PER_SAMPLE)
+    }
+
+    /// Drops every held key and the drag: what losing focus does.
+    pub fn lose_focus(&mut self) {
+        self.held = [false; Action::ALL.len()];
+        self.motion.clear_held();
+        self.drag = None;
+    }
+
+    /// Removes the block the centre ray enters, through the hill's own rules.
+    pub fn remove(&mut self) -> Result<Removal, EditError> {
+        let result = self.hill.remove_from(self.eye(), self.motion.forward());
+        if result.is_ok() {
+            self.revision += 1;
+        }
+        self.record(result.map(|removal| EditStatus::Removed {
+            cell: removal.cell,
+            index: removal.index,
+        }));
+        result
+    }
+
+    /// Undoes the outstanding removal, if the player box is clear of the cell.
+    pub fn undo(&mut self) -> Result<Restore, EditError> {
+        let feet = self.feet();
+        let result = self.hill.restore(feet);
+        if result.is_ok() {
+            self.revision += 1;
+        }
+        self.record(result.map(|restore| EditStatus::Restored {
+            cell: restore.cell,
+            index: restore.index,
+        }));
+        result
+    }
+
+    /// Puts the player on the hill's own deterministic spawn pose.
+    ///
+    /// The core's spawn is always supported, so this is the recovery pose: a
+    /// fall out of the world or the **T** key ends here.
+    pub fn respawn(&mut self) {
+        let feet = self.hill.respawn();
+        self.place(feet);
+        self.status = Some(EditStatus::Respawned { feet });
+    }
+
+    /// Records the last edit outcome.
+    fn record(&mut self, outcome: Result<EditStatus, EditError>) {
+        self.status = Some(match outcome {
+            Ok(status) => status,
+            Err(error) => EditStatus::Refused(error),
+        });
+    }
+
+    /// The cell and face the centre ray enters right now, if any.
+    ///
+    /// This is the same ray the **R** key fires — same eye, same direction, same
+    /// [`REACH`] — so the highlight always shows exactly what a removal would
+    /// take. It reads the live grid, so a cell that was removed highlights
+    /// nothing and the ray passes on to whatever is behind it.
+    pub fn highlight(&self) -> Option<Highlight> {
+        let hit = self
+            .hill
+            .pick_from(self.eye(), self.motion.forward())
+            .ok()
+            .flatten()?;
+        Some(Highlight {
+            cell: hit.cell,
+            face: hit.face?,
+        })
+    }
+
+    /// What the renderer holds, if it is current.
+    pub fn mesh_key(&self) -> MeshKey {
+        MeshKey {
+            revision: self.revision,
+            highlight: self.highlight(),
+        }
+    }
+
+    /// The terrain of the committed revision, without the highlight.
+    pub fn terrain_mesh(&self) -> &Mesh {
+        self.hill.mesh()
+    }
+
+    /// Exactly what the renderer should draw: committed terrain plus the
+    /// highlighted face, or the bare terrain when nothing is in reach.
+    pub fn draw_mesh(&self) -> Mesh {
+        let base = self.hill.mesh();
+        match self
+            .highlight()
+            .and_then(|target| with_highlight(base, target))
+        {
+            Some(mesh) => mesh,
+            None => base.clone(),
+        }
+    }
+
+    /// Advances the session by `seconds`.
+    ///
+    /// Order per frame: look keys, one bounded horizontal `walk` over the live
+    /// grid, one bounded vertical `sweep`, then the out-of-world check. A
+    /// non-finite or negative delta is treated as zero, and the delta is clamped
+    /// to [`MAX_STEP_SECONDS`] so a stalled frame cannot teleport the player.
+    ///
+    /// Returns whether anything moved, which the window uses to decide whether
+    /// it needs another redraw.
+    pub fn advance(&mut self, seconds: f32) -> bool {
+        let delta = if seconds.is_finite() {
+            seconds.clamp(0.0, MAX_STEP_SECONDS)
+        } else {
+            0.0
+        };
+        let mut moved = false;
+
+        let mut yaw = 0.0;
+        let mut pitch = 0.0;
+        if self.is_held(Action::LookLeft) {
+            yaw += LOOK_KEY_RATE * delta;
+        }
+        if self.is_held(Action::LookRight) {
+            yaw -= LOOK_KEY_RATE * delta;
+        }
+        if self.is_held(Action::LookUp) {
+            pitch += LOOK_KEY_RATE * delta;
+        }
+        if self.is_held(Action::LookDown) {
+            pitch -= LOOK_KEY_RATE * delta;
+        }
+        if (yaw != 0.0 || pitch != 0.0) && self.motion.look(yaw, pitch) {
+            moved = true;
+        }
+
+        let intent = self.motion.intent();
+        if !intent.is_idle() {
+            let step = intent.world_direction(self.motion.view()) * (WALK_SPEED * delta);
+            if let Some(outcome) = walk(self.hill.grid(), self.feet(), step)
+                && outcome.position != self.feet()
+            {
+                self.motion.set_position(outcome.position);
+                moved = true;
+            }
+        }
+
+        if delta > 0.0 {
+            self.vertical_speed =
+                (self.vertical_speed - GRAVITY * delta).clamp(-MAX_FALL_SPEED, MAX_FALL_SPEED);
+            let distance = self.vertical_speed * delta;
+            if distance != 0.0
+                && let Some(outcome) = sweep(self.hill.grid(), self.feet(), distance)
+            {
+                if outcome.position != self.feet() {
+                    self.motion.set_position(outcome.position);
+                    moved = true;
+                }
+                if outcome.is_blocked() {
+                    self.vertical_speed = 0.0;
+                }
+            }
+        }
+
+        if self.feet().y < self.fall_reset_y() {
+            self.respawn();
+            moved = true;
+        }
+        moved
+    }
+
+    /// The height below which a fall counts as out of the world.
+    fn fall_reset_y(&self) -> f32 {
+        self.hill.bounds().0[1] - FALL_RESET_DEPTH
+    }
+}
+
+/// `base` plus the entering-face quad of `target`.
+///
+/// The quad is the selected cell's face pushed [`HIGHLIGHT_OFFSET`] out along its
+/// own normal, so it wins the depth test against the coplanar block face and is
+/// drawn *over* the terrain rather than instead of it. Its indices are rebased
+/// onto `base`'s vertex range with checked arithmetic, so a range that cannot fit
+/// `u32` returns `None` and the caller keeps the plain terrain.
+fn with_highlight(base: &Mesh, target: Highlight) -> Option<Mesh> {
+    let face = VoxelFace {
+        cell: target.cell,
+        dir: target.face,
+        color: HIGHLIGHT_COLOR,
+    };
+    let mut quad = Mesh::from_voxel_faces(&[face]);
+    let [dx, dy, dz] = target.face.step();
+    let offset = [dx as f32, dy as f32, dz as f32].map(|value| value * HIGHLIGHT_OFFSET);
+    for vertex in &mut quad.vertices {
+        vertex.position[0] += offset[0];
+        vertex.position[1] += offset[1];
+        vertex.position[2] += offset[2];
+    }
+
+    let first = u32::try_from(base.vertices.len()).ok()?;
+    let indices: Vec<u32> = quad
+        .indices
+        .iter()
+        .map(|index| first.checked_add(*index))
+        .collect::<Option<Vec<_>>>()?;
+    let mut mesh = base.clone();
+    mesh.vertices.extend(quad.vertices);
+    mesh.indices.extend(indices);
+    Some(mesh)
+}
+
+/// What the command line asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// A file to write the offscreen captures to, instead of opening a window.
+    pub out: Option<PathBuf>,
+    /// Handle at most this many redraws, then exit; `0` keeps the window open.
+    ///
+    /// A run whose window is occluded, or whose session has no desktop, still
+    /// terminates: the count is redraws handled, not frames presented.
+    pub frames: u32,
+    /// Offscreen capture size in pixels.
+    pub size: (u32, u32),
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            out: None,
+            frames: 0,
+            size: (960, 540),
+        }
+    }
+}
+
+impl Options {
+    /// Parses `--out PATH`, `--frames N` and `--size WxH`.
+    ///
+    /// An unknown or malformed argument is an error rather than being ignored,
+    /// so a typo cannot silently start a window when a capture was intended.
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = args.into_iter();
+        while let Some(argument) = args.next() {
+            match argument.as_str() {
+                "--out" => {
+                    let path = args.next().context("--out needs a file path after it")?;
+                    ensure!(!path.is_empty(), "--out needs a non-empty file path");
+                    options.out = Some(PathBuf::from(path));
+                }
+                "--frames" => {
+                    let value = args
+                        .next()
+                        .context("--frames needs a frame count after it")?;
+                    options.frames = value
+                        .parse()
+                        .with_context(|| format!("--frames {value} is not a frame count"))?;
+                }
+                "--size" => {
+                    let value = args.next().context("--size needs WxH after it")?;
+                    let (width, height) = value
+                        .split_once('x')
+                        .with_context(|| format!("--size {value} is not WxH"))?;
+                    let width: u32 = width
+                        .parse()
+                        .with_context(|| format!("--size {value} has no usable width"))?;
+                    let height: u32 = height
+                        .parse()
+                        .with_context(|| format!("--size {value} has no usable height"))?;
+                    ensure!(
+                        width > 0 && height > 0,
+                        "--size {value} has a zero dimension"
+                    );
+                    options.size = (width, height);
+                }
+                other => anyhow::bail!(
+                    "unknown argument {other:?}; this example takes --out PATH, --frames N and --size WxH"
+                ),
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let options = Options::parse(std::env::args().skip(1))?;
+    match &options.out {
+        Some(path) => capture(path, options.size),
+        None => run_window(options),
+    }
+}
+
+/// Writes `path`, then the same camera after a removal and after the undo.
+///
+/// All three frames use the fixed initial pose and the bare terrain — no
+/// highlight quad — so the removal is the only difference between them. The undo
+/// image is compared byte for byte with the first one, which is the readback
+/// proof that the renderer is showing the committed revision and not a stale
+/// upload.
+fn capture(path: &Path, size: (u32, u32)) -> Result<()> {
+    ensure!(
+        size.0 > 0 && size.1 > 0,
+        "the capture size {}x{} has a zero dimension",
+        size.0,
+        size.1
+    );
+    let mut play = Play::new()?;
+    let instance = render::create_instance();
+    let gpu = pollster::block_on(Gpu::init(&instance, None)).with_context(|| {
+        format!(
+            "no wgpu adapter for the {} backend; the capture needs a GPU",
+            render::primary_backend_name()
+        )
+    })?;
+    println!(
+        "adapter: {} ({:?}, {:?})",
+        gpu.adapter_info.name, gpu.adapter_info.backend, gpu.adapter_info.device_type
+    );
+
+    let aspect = size.0 as f32 / size.1 as f32;
+    let mut renderer = Renderer::new(
+        &gpu,
+        render::COLOR_FORMAT,
+        play.terrain_mesh(),
+        play.camera().view_proj(aspect),
+    );
+    let before = render::render_offscreen(&gpu, &mut renderer, size.0, size.1)?;
+    pixels::write_png(path, &before).with_context(|| format!("writing {}", path.display()))?;
+
+    let removal = play.remove().context("removing the marker")?;
+    renderer.set_mesh(&gpu, play.terrain_mesh());
+    let removed_path = beside(path, "removed");
+    let removed = render::render_offscreen(&gpu, &mut renderer, size.0, size.1)?;
+    pixels::write_png(&removed_path, &removed)
+        .with_context(|| format!("writing {}", removed_path.display()))?;
+
+    let restore = play.undo().context("undoing the removal")?;
+    renderer.set_mesh(&gpu, play.terrain_mesh());
+    let undone_path = beside(path, "undone");
+    let undone = render::render_offscreen(&gpu, &mut renderer, size.0, size.1)?;
+    pixels::write_png(&undone_path, &undone)
+        .with_context(|| format!("writing {}", undone_path.display()))?;
+
+    let changed = before
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(removed.rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    let restored_identically = undone.rgba == before.rgba;
+    println!(
+        "hill: removed {:?} (index {}), restored {:?} (index {}); {changed} pixel(s) changed; undo byte-identical: {restored_identically}",
+        removal.cell, removal.index, restore.cell, restore.index
+    );
+    println!(
+        "hill: wrote {} , {} and {}",
+        path.display(),
+        removed_path.display(),
+        undone_path.display()
+    );
+    ensure!(
+        changed > 0,
+        "the removal changed no pixels, so the renderer did not follow the revision"
+    );
+    ensure!(
+        restored_identically,
+        "the undo did not restore the bytes the first frame had"
+    );
+    Ok(())
+}
+
+/// `path` with `label` added before its extension: `hill.png` -> `hill-removed.png`.
+fn beside(path: &Path, label: &str) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "hill".to_string());
+    let name = match path.extension() {
+        Some(extension) => format!("{stem}-{label}.{}", extension.to_string_lossy()),
+        None => format!("{stem}-{label}.png"),
+    };
+    path.with_file_name(name)
+}
+
+/// Opens the window and plays until it is closed (or `--frames` frames ran).
+fn run_window(options: Options) -> Result<()> {
+    let play = Play::new()?;
+    let event_loop = EventLoop::new().context("creating the event loop")?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let instance = render::create_instance();
+    let mut app = App {
+        options,
+        play,
+        instance,
+        state: None,
+        cursor: None,
+        last_frame: Instant::now(),
+        ticks: 0,
+        presented: 0,
+    };
+    event_loop
+        .run_app(&mut app)
+        .context("running the event loop")
+}
+
+/// Everything that only exists while the window does.
+struct WindowState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    renderer: Renderer,
+    /// The mesh key the renderer currently holds.
+    uploaded: Option<MeshKey>,
+}
+
+impl WindowState {
+    fn new(instance: &wgpu::Instance, window: Arc<Window>, play: &Play) -> Result<Self> {
+        let surface = instance
+            .create_surface(window.clone())
+            .context("creating the window surface")?;
+        let gpu = pollster::block_on(Gpu::init(instance, Some(&surface)))?;
+        let capabilities = surface.get_capabilities(&gpu.adapter);
+        let format = preferred_format(&capabilities);
+        let size = window.inner_size();
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: capabilities.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&gpu.device, &config);
+        let aspect = config.width as f32 / config.height.max(1) as f32;
+        let renderer = Renderer::new(
+            &gpu,
+            format,
+            &play.draw_mesh(),
+            play.camera().view_proj(aspect),
+        );
+        Ok(Self {
+            window,
+            surface,
+            config,
+            gpu,
+            renderer,
+            uploaded: Some(play.mesh_key()),
+        })
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        self.config.width = size.width;
+        self.config.height = size.height;
+        self.surface.configure(&self.gpu.device, &self.config);
+    }
+
+    /// Draws one frame. An occluded or stale surface is a skip, not an error.
+    fn draw(&mut self) -> Result<bool> {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.gpu.device, &self.config);
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(false);
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                anyhow::bail!("surface validation error while acquiring a texture");
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hill-encoder"),
+            });
+        self.renderer.draw(
+            &self.gpu,
+            &mut encoder,
+            &view,
+            self.config.width,
+            self.config.height,
+        );
+        self.gpu.queue.submit(Some(encoder.finish()));
+        self.gpu.queue.present(frame);
+        Ok(true)
+    }
+}
+
+struct App {
+    options: Options,
+    play: Play,
+    instance: wgpu::Instance,
+    state: Option<WindowState>,
+    /// Last cursor position, so a button press can start a drag there.
+    cursor: Option<(f64, f64)>,
+    last_frame: Instant,
+    /// Redraws handled, whether or not a frame could be presented.
+    ticks: u32,
+    presented: u32,
+}
+
+impl App {
+    /// Advances the session, coalesces at most one mesh upload, and draws.
+    fn frame(&mut self, event_loop: &ActiveEventLoop) {
+        let App {
+            options,
+            play,
+            state,
+            last_frame,
+            ticks,
+            presented,
+            ..
+        } = self;
+        let Some(state) = state.as_mut() else {
+            return;
+        };
+        if options.frames > 0 && *ticks >= options.frames {
+            event_loop.exit();
+            return;
+        }
+        *ticks += 1;
+
+        let now = Instant::now();
+        let delta = now.duration_since(*last_frame).as_secs_f32();
+        *last_frame = now;
+        play.advance(delta);
+        if let Some(status) = play.take_status() {
+            println!("hill: {}", status.describe(play.hill().solid_count()));
+        }
+
+        // One upload per committed revision or highlight change; a still frame
+        // re-uses the buffers it already has.
+        let key = play.mesh_key();
+        if state.uploaded != Some(key) {
+            state.renderer.set_mesh(&state.gpu, &play.draw_mesh());
+            state.uploaded = Some(key);
+        }
+        let aspect = state.config.width as f32 / state.config.height.max(1) as f32;
+        state
+            .renderer
+            .set_view_proj(&state.gpu.queue, play.camera().view_proj(aspect));
+
+        match state.draw() {
+            Ok(true) => *presented += 1,
+            Ok(false) => {}
+            Err(error) => {
+                log::error!("draw failed: {error:#}");
+                event_loop.exit();
+                return;
+            }
+        }
+
+        if options.frames > 0 && *ticks >= options.frames {
+            println!(
+                "hill: {} redraw(s), {} frame(s) presented at {}x{} on {} ({:?})",
+                *ticks,
+                *presented,
+                state.config.width,
+                state.config.height,
+                state.gpu.adapter_info.name,
+                state.gpu.adapter_info.backend
+            );
+            if *presented == 0 {
+                println!(
+                    "hill: no frame was presented (the window is occluded or the session has no \
+                     desktop); the --out capture is the authoritative check"
+                );
+            }
+            event_loop.exit();
+        } else {
+            state.window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Lithicraft editable hill")
+            .with_inner_size(PhysicalSize::new(self.options.size.0, self.options.size.1));
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                log::error!("failed to create a window: {error}");
+                event_loop.exit();
+                return;
+            }
+        };
+        match WindowState::new(&self.instance, window.clone(), &self.play) {
+            Ok(state) => {
+                println!(
+                    "hill: {}x{} surface on {} ({:?})",
+                    state.config.width,
+                    state.config.height,
+                    state.gpu.adapter_info.name,
+                    state.gpu.adapter_info.backend
+                );
+                println!(
+                    "hill: standing at {:?} beside the marker {:?}; R removes, U undoes, T respawns",
+                    self.play.feet(),
+                    self.play.marker()
+                );
+                self.state = Some(state);
+                self.last_frame = Instant::now();
+                window.request_redraw();
+            }
+            Err(error) => {
+                log::error!("failed to initialize rendering: {error:#}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => state.resize(size),
+            WindowEvent::Focused(false) => {
+                // No key is held and no drag survives the window losing focus.
+                self.play.lose_focus();
+            }
+            WindowEvent::CursorLeft { .. } => self.play.drag_end(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x, position.y);
+                self.cursor = Some((x, y));
+                self.play.drag_move(x, y);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Some((x, y)) = self.cursor {
+                    self.play.drag_start(x, y);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.play.drag_end(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                {
+                    event_loop.exit();
+                    return;
+                }
+                if let Some(action) = action_for(&event.logical_key) {
+                    let pressed = event.state == ElementState::Pressed;
+                    self.play.on_key(action, pressed);
+                    if let Some(status) = self.play.take_status() {
+                        println!("hill: {}", status.describe(self.play.hill().solid_count()));
+                    }
+                }
+                state.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => self.frame(event_loop),
+            _ => {}
+        }
+    }
+
+    /// A `--frames` run drives its own frames here, so it terminates even when
+    /// the compositor never asks for a redraw (an occluded or headless session).
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.options.frames > 0 && self.ticks < self.options.frames {
+            self.frame(event_loop);
+        }
+    }
+}
+
+/// Picks an sRGB surface format when one is available, the same choice the
+/// other windows make, so the window and the PNGs use one colour space.
+fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
+    const PREFERRED: [wgpu::TextureFormat; 2] = [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ];
+    PREFERRED
+        .iter()
+        .copied()
+        .find(|format| capabilities.formats.contains(format))
+        .or_else(|| capabilities.formats.first().copied())
+        .unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bundled hill as a session, or a failure with the reason.
+    fn play() -> Play {
+        Play::new().expect("the bundled hill is playable")
+    }
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1.0e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    /// Whether two colours are the same hue, ignoring the renderer's shading.
+    fn same_hue(actual: [f32; 4], expected: [f32; 4]) -> bool {
+        let scale = actual[0] / expected[0];
+        scale > 0.0
+            && (0..4).all(|channel| (actual[channel] - expected[channel] * scale).abs() < 1.0e-4)
+    }
+
+    fn gpu_required() -> bool {
+        matches!(std::env::var("LITHICRAFT_REQUIRE_GPU").as_deref(), Ok("1"))
+    }
+
+    #[test]
+    fn the_initial_pose_is_supported_and_grounded_beside_the_marker() {
+        let play = play();
+        let (feet, view) = play.start_pose();
+        let marker = play.marker();
+        let grid = play.hill().grid();
+
+        assert!(
+            fits(grid, feet, PLAYER),
+            "the player box has to fit at {feet:?}"
+        );
+        assert!(
+            grounded(grid, feet, PLAYER),
+            "{feet:?} has to stand on a cell"
+        );
+        assert_eq!(play.feet(), feet);
+        assert_eq!(play.view(), view);
+        assert_eq!(play.eye(), feet + Vec3::Y * EYE_HEIGHT);
+
+        // Adjacent to the marker and level with it, not on top of it.
+        let centre = Vec3::new(
+            marker[0] as f32 + 0.5,
+            marker[1] as f32 + 0.5,
+            marker[2] as f32 + 0.5,
+        );
+        assert_close(feet.y, marker[1] as f32);
+        let flat = Vec3::new(centre.x - feet.x, 0.0, centre.z - feet.z).length();
+        assert!(
+            (1.0..1.5).contains(&flat),
+            "the start pose is one cell from the marker, got {flat}"
+        );
+
+        // The view really does point at the marker's centre.
+        let aim = (centre - play.eye()).normalize();
+        assert!(
+            view.forward().dot(aim) > 0.999,
+            "the start view has to look at the marker: {}",
+            view.forward().dot(aim)
+        );
+    }
+
+    #[test]
+    fn the_first_remove_key_empties_the_marker_cell() {
+        let mut play = play();
+        let marker = play.marker();
+        let hit = play
+            .hill()
+            .pick_from(play.eye(), play.view().forward())
+            .expect("a usable ray")
+            .expect("the marker is in reach");
+        assert_eq!(
+            hit.cell,
+            [marker[0] as i32, marker[1] as i32, marker[2] as i32]
+        );
+        assert!(hit.face.is_some(), "the ray enters the cell through a face");
+        assert!(hit.distance > 0.0 && hit.distance <= REACH);
+
+        assert_eq!(play.hill().solid_count(), 948);
+        play.on_key(Action::Remove, true);
+        assert_eq!(play.hill().solid_count(), 947);
+        assert_eq!(
+            play.hill().pending().map(|pending| pending.cell),
+            Some(marker)
+        );
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Removed {
+                cell: marker,
+                index: 4
+            })
+        );
+        // The emptied cell is authoritative for collision straight away.
+        assert!(!play.hill().grid().is_solid(marker));
+    }
+
+    #[test]
+    fn the_draw_mesh_is_the_committed_terrain_plus_one_highlighted_face() {
+        let play = play();
+        let base = play.terrain_mesh();
+        let target = play
+            .highlight()
+            .expect("the start aim highlights the marker");
+        let marker = play.marker();
+        assert_eq!(
+            target.cell,
+            [marker[0] as i32, marker[1] as i32, marker[2] as i32]
+        );
+
+        let draw = play.draw_mesh();
+        assert_eq!(draw.vertices.len(), base.vertices.len() + 4);
+        assert_eq!(draw.indices.len(), base.indices.len() + 6);
+        assert_eq!(draw.vertices[..base.vertices.len()], base.vertices[..]);
+        assert_eq!(draw.indices[..base.indices.len()], base.indices[..]);
+
+        // The appended indices are rebased past the terrain's own vertices.
+        let first = base.vertices.len() as u32;
+        assert!(
+            draw.indices[base.indices.len()..]
+                .iter()
+                .all(|index| (first..first + 4).contains(index)),
+            "the quad's indices have to be rebased onto the terrain's range"
+        );
+
+        // The quad carries the highlight colour, shaded, and lies on the face
+        // plane pushed out along the face normal.
+        let quad = &draw.vertices[base.vertices.len()..];
+        assert!(
+            quad.iter()
+                .all(|vertex| same_hue(vertex.color, HIGHLIGHT_COLOR))
+        );
+        let [dx, dy, dz] = target.face.normal();
+        let plane = [
+            target.cell[0] as f32 + dx * (if dx > 0.0 { 1.0 } else { 0.0 }) + dx * HIGHLIGHT_OFFSET,
+            target.cell[1] as f32 + dy * (if dy > 0.0 { 1.0 } else { 0.0 }) + dy * HIGHLIGHT_OFFSET,
+            target.cell[2] as f32 + dz * (if dz > 0.0 { 1.0 } else { 0.0 }) + dz * HIGHLIGHT_OFFSET,
+        ];
+        let axis = if dx != 0.0 {
+            0
+        } else if dy != 0.0 {
+            1
+        } else {
+            2
+        };
+        for vertex in quad {
+            assert_close(vertex.position[axis], plane[axis]);
+        }
+    }
+
+    #[test]
+    fn looking_at_the_sky_draws_the_bare_terrain() {
+        let mut play = play();
+        assert!(play.set_view(0.0, 1.4));
+        assert!(play.highlight().is_none(), "nothing is in reach looking up");
+        let draw = play.draw_mesh();
+        let base = play.terrain_mesh();
+        assert_eq!(draw.vertices, base.vertices);
+        assert_eq!(draw.indices, base.indices);
+    }
+
+    #[test]
+    fn an_undo_returns_the_draw_mesh_to_the_pristine_one() {
+        let mut play = play();
+        let pristine = play.draw_mesh();
+
+        play.on_key(Action::Remove, true);
+        let removed = play.draw_mesh();
+        assert_ne!(removed.vertices.len(), pristine.vertices.len());
+        assert_eq!(play.hill().solid_count(), 947);
+
+        play.on_key(Action::Remove, false);
+        play.on_key(Action::Undo, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Restored {
+                cell: play.marker(),
+                index: 4
+            })
+        );
+
+        // Exactly the bytes the first frame had: the same terrain, the same
+        // highlighted marker face.
+        let undone = play.draw_mesh();
+        assert_eq!(undone.vertices, pristine.vertices);
+        assert_eq!(undone.indices, pristine.indices);
+        assert_eq!(play.hill().solid_count(), 948);
+        assert!(play.hill().pending().is_none());
+    }
+
+    #[test]
+    fn the_mesh_key_moves_only_on_a_committed_edit_or_a_new_face() {
+        let mut play = play();
+        let start = play.mesh_key();
+        assert_eq!(play.mesh_key(), start);
+
+        // Standing still and settling under gravity changes no geometry.
+        play.advance(0.05);
+        assert_eq!(play.mesh_key(), start);
+
+        play.on_key(Action::Remove, true);
+        let removed = play.mesh_key();
+        assert_ne!(removed, start, "a removal has to invalidate the upload");
+        play.advance(0.05);
+        assert_eq!(play.mesh_key(), removed);
+
+        // The undo brings the world back to the very same geometry, but the
+        // revision counter still moves: the renderer re-uploads and lands on
+        // bytes identical to the first upload.
+        play.on_key(Action::Remove, false);
+        play.on_key(Action::Undo, true);
+        let undone = play.mesh_key();
+        assert_ne!(undone, removed);
+        assert_eq!(undone.highlight, start.highlight);
+
+        // The re-uploaded bytes are the terrain plus one face again, and the
+        // terrain part is bit-identical to the pristine one.
+        let terrain = play.terrain_mesh();
+        let draw = play.draw_mesh();
+        assert_eq!(
+            draw.vertices[..terrain.vertices.len()],
+            terrain.vertices[..]
+        );
+        assert_eq!(draw.indices[..terrain.indices.len()], terrain.indices[..]);
+        assert_eq!(draw.vertices.len(), terrain.vertices.len() + 4);
+    }
+
+    #[test]
+    fn a_held_key_acts_once_and_a_fresh_press_is_refused_while_pending() {
+        let mut play = play();
+        play.on_key(Action::Remove, true);
+        let first = play.hill().pending();
+        assert!(first.is_some());
+        assert_eq!(play.hill().solid_count(), 947);
+        // Reported once, when the press happened.
+        assert!(matches!(
+            play.take_status(),
+            Some(EditStatus::Removed { .. })
+        ));
+
+        // An operating system repeat is another `pressed` with no release: it is
+        // not a new press and does nothing at all.
+        play.on_key(Action::Remove, true);
+        assert_eq!(play.hill().pending(), first);
+        assert_eq!(play.hill().solid_count(), 947);
+        assert!(play.take_status().is_none(), "a repeat records no outcome");
+
+        // A real release and press is a fresh attempt, which the core refuses.
+        play.on_key(Action::Remove, false);
+        play.on_key(Action::Remove, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::AlreadyPending))
+        );
+        assert_eq!(play.hill().pending(), first);
+        assert_eq!(play.hill().solid_count(), 947);
+    }
+
+    #[test]
+    fn the_undo_is_refused_while_the_player_stands_in_the_cell() {
+        let mut play = play();
+        let marker = play.marker();
+        play.on_key(Action::Remove, true);
+        play.on_key(Action::Remove, false);
+
+        // Standing in the emptied cell is a supported pose and it overlaps the
+        // block the undo would write back.
+        let inside = Vec3::new(
+            marker[0] as f32 + 0.5,
+            marker[1] as f32,
+            marker[2] as f32 + 0.5,
+        );
+        assert!(fits(play.hill().grid(), inside, PLAYER));
+        assert!(play.place(inside));
+        assert!(play.is_grounded());
+
+        play.on_key(Action::Undo, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Refused(EditError::PlayerOverlap))
+        );
+        assert_eq!(play.hill().solid_count(), 947);
+        assert!(play.hill().pending().is_some());
+        assert!(!play.hill().grid().is_solid(marker));
+
+        // Move clear and the same pending undo goes through.
+        play.on_key(Action::Undo, false);
+        assert!(play.place(play.start_pose().0));
+        play.on_key(Action::Undo, true);
+        assert_eq!(
+            play.take_status(),
+            Some(EditStatus::Restored {
+                cell: marker,
+                index: 4
+            })
+        );
+        assert_eq!(play.hill().solid_count(), 948);
+        assert!(play.hill().grid().is_solid(marker));
+    }
+
+    #[test]
+    fn focus_loss_drops_every_held_key_and_the_drag() {
+        let mut play = play();
+        play.on_key(Action::Forward, true);
+        play.on_key(Action::LookLeft, true);
+        play.drag_start(10.0, 10.0);
+        play.drag_move(60.0, 10.0);
+        let turned = play.view();
+        assert_ne!(turned, play.start_pose().1);
+
+        play.lose_focus();
+        assert!(!play.is_held(Action::Forward));
+        assert!(!play.is_held(Action::LookLeft));
+
+        let feet = play.feet();
+        play.advance(0.1);
+        assert!(
+            (play.feet() - feet).length() < 1.0e-4,
+            "a released walk cannot move the player: {:?} -> {:?}",
+            feet,
+            play.feet()
+        );
+        assert_eq!(play.view(), turned, "a released look key cannot turn");
+
+        // Cursor motion without a button turns nothing.
+        play.drag_move(400.0, 300.0);
+        assert_eq!(play.view(), turned);
+        play.drag_start(400.0, 300.0);
+        play.drag_move(500.0, 300.0);
+        assert_ne!(play.view(), turned, "a fresh drag turns the view again");
+    }
+
+    #[test]
+    fn the_player_walks_into_the_marker_then_through_the_emptied_cell() {
+        let mut play = play();
+        let marker = play.marker();
+        let start = play.feet();
+        let centre = Vec3::new(
+            marker[0] as f32 + 0.5,
+            marker[1] as f32 + 0.5,
+            marker[2] as f32 + 0.5,
+        );
+        let aim = Vec3::new(centre.x - start.x, 0.0, centre.z - start.z).normalize();
+        assert!(
+            play.view().flat_forward().dot(aim) > 0.999,
+            "the start view faces the marker, so forward is the way in"
+        );
+
+        play.on_key(Action::Forward, true);
+        for _ in 0..6 {
+            play.advance(0.1);
+        }
+        let blocked = (play.feet() - start).dot(aim);
+        assert!(
+            blocked < 0.5,
+            "the marker has to stop the walk short, it reached {blocked}"
+        );
+        assert!(play.is_grounded());
+
+        play.on_key(Action::Remove, true);
+        play.on_key(Action::Remove, false);
+        assert_eq!(play.hill().solid_count(), 947);
+
+        let resumed = play.feet();
+        for _ in 0..6 {
+            play.advance(0.1);
+        }
+        let through = (play.feet() - resumed).dot(aim);
+        assert!(
+            through > 1.0,
+            "the emptied cell has to let the walk through, it covered {through}"
+        );
+        assert!(play.is_grounded());
+        assert!(
+            (play.feet() - start).dot(aim) > 1.2,
+            "the player ends up past the cell the marker was in"
+        );
+    }
+
+    #[test]
+    fn a_fall_lands_and_a_fall_out_of_the_world_respawns_supported() {
+        let mut play = play();
+        let ground = play.feet();
+        assert!(play.place(ground + Vec3::Y * 3.0));
+        for _ in 0..80 {
+            play.advance(0.05);
+        }
+        assert!(play.is_grounded(), "the fall has to end on a cell");
+        assert_close(play.feet().y, ground.y);
+        assert_close(play.feet().x, ground.x);
+        assert_close(play.feet().z, ground.z);
+
+        // Past the world: the session puts the player on the hill's own spawn.
+        assert!(play.place(Vec3::new(ground.x, -10.0, ground.z)));
+        play.advance(0.05);
+        assert_eq!(play.feet(), play.hill().respawn());
+        assert!(matches!(
+            play.take_status(),
+            Some(EditStatus::Respawned { .. })
+        ));
+        assert!(play.is_grounded());
+        assert!(fits(play.hill().grid(), play.feet(), PLAYER));
+    }
+
+    #[test]
+    fn a_scripted_session_replays_to_the_same_pose_and_mesh() {
+        fn script() -> (
+            Vec3,
+            ViewAngles,
+            usize,
+            Option<MeshKey>,
+            Vec<[f32; 3]>,
+            Vec<u32>,
+        ) {
+            let mut play = play();
+            play.on_key(Action::Remove, true);
+            play.on_key(Action::Remove, false);
+            play.on_key(Action::Forward, true);
+            for _ in 0..5 {
+                play.advance(0.1);
+            }
+            play.on_key(Action::Forward, false);
+            play.on_key(Action::LookRight, true);
+            play.advance(0.1);
+            play.on_key(Action::LookRight, false);
+            play.on_key(Action::Undo, true);
+            let mesh = play.draw_mesh();
+            (
+                play.feet(),
+                play.view(),
+                play.hill().solid_count(),
+                play.hill().pending().map(|_| play.mesh_key()),
+                mesh.vertices.iter().map(|vertex| vertex.position).collect(),
+                mesh.indices,
+            )
+        }
+
+        let first = script();
+        let second = script();
+        assert_eq!(first, second, "the same input has to replay identically");
+        assert_eq!(first.2, 948, "the script ends with the marker restored");
+        assert!(first.3.is_none(), "the script ends with nothing pending");
+        assert!(!first.4.is_empty());
+    }
+
+    #[test]
+    fn the_options_take_only_the_documented_arguments() {
+        fn args(items: &[&str]) -> Result<Options> {
+            Options::parse(items.iter().map(|item| item.to_string()))
+        }
+        assert_eq!(args(&[]).unwrap(), Options::default());
+        assert_eq!(args(&["--frames", "3"]).unwrap().frames, 3);
+        assert_eq!(
+            args(&["--out", "target/hill.png"]).unwrap().out,
+            Some(PathBuf::from("target/hill.png"))
+        );
+        assert_eq!(args(&["--size", "320x200"]).unwrap().size, (320, 200));
+        assert!(args(&["--out"]).is_err());
+        assert!(args(&["--frames", "many"]).is_err());
+        assert!(args(&["--size", "320"]).is_err());
+        assert!(args(&["--size", "0x200"]).is_err());
+        assert!(args(&["--window"]).is_err());
+    }
+
+    #[test]
+    fn the_capture_paths_are_derived_beside_the_given_file() {
+        assert_eq!(
+            beside(Path::new("target/hill.png"), "removed"),
+            PathBuf::from("target/hill-removed.png")
+        );
+        assert_eq!(
+            beside(Path::new("/tmp/a.b.png"), "undone"),
+            PathBuf::from("/tmp/a.b-undone.png")
+        );
+        assert_eq!(
+            beside(Path::new("target/hill"), "removed"),
+            PathBuf::from("target/hill-removed.png")
+        );
+    }
+
+    /// Offscreen GPU evidence that a removal and its undo reach the pixels.
+    ///
+    /// Ignored by default because it needs an adapter. The base frames use the
+    /// bare terrain at the fixed start camera, so the only difference between
+    /// "before" and "removed" is the block that changed, and the undo has to
+    /// reproduce the first image byte for byte. Highlight composition is its own
+    /// check: the quad is drawn over the terrain, and the same ray may correctly
+    /// highlight a newly exposed cell after the removal, so nothing asserts that
+    /// the highlight disappears.
+    #[test]
+    #[ignore = "needs a GPU; run explicitly with --ignored"]
+    fn metal_a_removal_and_its_undo_reach_the_pixels() -> Result<()> {
+        let instance = render::create_instance();
+        let Ok(gpu) = pollster::block_on(Gpu::init(&instance, None)) else {
+            assert!(
+                !gpu_required(),
+                "LITHICRAFT_REQUIRE_GPU=1 but no wgpu adapter for the {} backend",
+                render::primary_backend_name()
+            );
+            eprintln!(
+                "skipping: no wgpu adapter available for the {} backend",
+                render::primary_backend_name()
+            );
+            return Ok(());
+        };
+        println!(
+            "adapter: {} ({:?}, {:?})",
+            gpu.adapter_info.name, gpu.adapter_info.backend, gpu.adapter_info.device_type
+        );
+
+        let mut play = play();
+        let (width, height) = (960u32, 540u32);
+        let aspect = width as f32 / height as f32;
+        let camera = play.camera();
+        let view_proj = camera.view_proj(aspect);
+        let mut renderer =
+            Renderer::new(&gpu, render::COLOR_FORMAT, play.terrain_mesh(), view_proj);
+
+        let base = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+        renderer.set_mesh(&gpu, &play.draw_mesh());
+        let highlighted_base = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        let removal = play.remove().context("removing the marker")?;
+        renderer.set_mesh(&gpu, play.terrain_mesh());
+        let removed = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+        renderer.set_mesh(&gpu, &play.draw_mesh());
+        let highlighted_removed = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        let restore = play.undo().context("undoing the removal")?;
+        renderer.set_mesh(&gpu, play.terrain_mesh());
+        let undone = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+        renderer.set_mesh(&gpu, &play.draw_mesh());
+        let highlighted_undone = render::render_offscreen(&gpu, &mut renderer, width, height)?;
+
+        let changed = pixels_differing(&base, &removed);
+        let highlight_only = pixels_differing(&base, &highlighted_base);
+        let highlight_after = pixels_differing(&removed, &highlighted_removed);
+        println!(
+            "metal: removed {:?} (index {}), restored {:?} (index {})",
+            removal.cell, removal.index, restore.cell, restore.index
+        );
+        println!(
+            "metal: {changed} pixel(s) changed on removal, {highlight_only} highlight pixel(s) before, {highlight_after} after"
+        );
+
+        let box_ = projected_box(camera, aspect, removal.cell, width, height)
+            .context("the marker cell projects in front of the camera")?;
+        let outside = pixels_outside(&base, &removed, box_);
+        println!(
+            "metal: the marker projects into {:?}; {outside} changed pixel(s) outside that box",
+            box_
+        );
+        assert!(changed > 500, "the removal has to change real pixels");
+        assert_eq!(outside, 0, "only the marker may change between the frames");
+        assert!(
+            highlight_only > 0,
+            "the highlighted face has to be drawn over the terrain"
+        );
+        assert_eq!(
+            undone.rgba, base.rgba,
+            "the undo has to reproduce the first frame byte for byte"
+        );
+        assert_eq!(
+            highlighted_undone.rgba, highlighted_base.rgba,
+            "the undo has to reproduce the highlighted frame byte for byte"
+        );
+
+        let dir = Path::new("target/lithicraft-hill-oracle");
+        std::fs::create_dir_all(dir)?;
+        pixels::write_png(&dir.join("base.png"), &base)?;
+        pixels::write_png(&dir.join("removed.png"), &removed)?;
+        pixels::write_png(&dir.join("undone.png"), &undone)?;
+        pixels::write_png(&dir.join("highlighted-base.png"), &highlighted_base)?;
+        println!(
+            "metal: base digest {:08x}, removed digest {:08x}, box {:?}",
+            digest(&base),
+            digest(&removed),
+            box_
+        );
+        Ok(())
+    }
+
+    /// The pixels two images of the same size differ at.
+    fn pixels_differing(a: &render::OffscreenImage, b: &render::OffscreenImage) -> usize {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.rgba.as_chunks::<4>().0.iter())
+            .filter(|(left, right)| left != right)
+            .count()
+    }
+
+    /// The pixels two images differ at that lie outside `box_`.
+    fn pixels_outside(
+        a: &render::OffscreenImage,
+        b: &render::OffscreenImage,
+        box_: (u32, u32, u32, u32),
+    ) -> usize {
+        let mut outside = 0;
+        for y in 0..a.height {
+            for x in 0..a.width {
+                if a.pixel(x, y) == b.pixel(x, y) {
+                    continue;
+                }
+                let inside = x >= box_.0 && x <= box_.2 && y >= box_.1 && y <= box_.3;
+                if !inside {
+                    outside += 1;
+                }
+            }
+        }
+        outside
+    }
+
+    /// The screen-space box one cell covers, in the inclusive pixel range.
+    ///
+    /// The eight corners are projected through the same matrix the frame uses,
+    /// then padded by two pixels for the highlight offset and for edge coverage.
+    fn projected_box(
+        camera: Camera,
+        aspect: f32,
+        cell: Cell,
+        width: u32,
+        height: u32,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let matrix = glam::Mat4::from_cols_array_2d(&camera.view_proj(aspect));
+        let pad = HIGHLIGHT_OFFSET + 0.5;
+        let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for corner in 0..8 {
+            let point = Vec3::new(
+                cell[0] as f32 + if corner & 1 == 0 { 0.0 } else { 1.0 },
+                cell[1] as f32 + if corner & 2 == 0 { 0.0 } else { 1.0 },
+                cell[2] as f32 + if corner & 4 == 0 { 0.0 } else { 1.0 },
+            );
+            let clip = matrix * point.extend(1.0);
+            if clip.w <= 0.0 {
+                return None;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let x = (ndc.x * 0.5 + 0.5) * width as f32;
+            let y = (0.5 - ndc.y * 0.5) * height as f32;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let clamp_x = |value: f32| value.clamp(0.0, width.saturating_sub(1) as f32) as u32;
+        let clamp_y = |value: f32| value.clamp(0.0, height.saturating_sub(1) as f32) as u32;
+        Some((
+            clamp_x(min_x - pad),
+            clamp_y(min_y - pad),
+            clamp_x(max_x + pad),
+            clamp_y(max_y + pad),
+        ))
+    }
+
+    /// FNV-1a 32 over the image, printed so a run can be compared with another.
+    fn digest(image: &render::OffscreenImage) -> u32 {
+        let mut hash = 0x811c_9dc5u32;
+        for byte in &image.rgba {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        hash
+    }
+}
