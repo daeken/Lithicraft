@@ -23,6 +23,15 @@
 //! window focus does the same, so a dropped key-up cannot leave the walker
 //! moving; pressing Play again resumes the last pose.
 //!
+//! Look can also come from the mouse, without taking the pointer away from the
+//! desktop. Holding the left button in the scene and dragging turns the view by
+//! the difference between successive pointer positions, so the cursor stays
+//! visible and ungrabbed and the client never moves or hides it. Releasing the
+//! button, leaving the window, losing focus or pressing Escape ends the drag,
+//! and the first position after any of those is only a fresh reference, so the
+//! view cannot jump when a drag begins or the pointer comes back. The arrow
+//! keys look whether or not a drag is in progress.
+//!
 //! Gravity is part of the fixture too: a walker whose feet lose their slab
 //! falls, accelerating up to a bounded speed and sweeping down in steps that
 //! cannot pass through a slab, and lands on the next drawn slab top below.
@@ -129,6 +138,24 @@ pub enum Command {
 
 /// Keyboard look rate, in radians per second while an arrow key is held.
 pub const KEYBOARD_LOOK_RATE: f32 = 1.8;
+
+/// Radians of view turn per logical pixel of drag.
+///
+/// This is the fixture's own sensitivity, not a Bedrock setting: roughly 0.14
+/// degrees per pixel, using the same logical coordinates the menu is laid out
+/// in so the feel does not change with the display scale factor.
+pub const MOUSE_LOOK_RADIANS_PER_PIXEL: f32 = 0.0025;
+
+/// The most the view may turn from one drag sample, in radians on each axis.
+///
+/// A drag sample is the difference between two pointer positions, and pointer
+/// events are not guaranteed to arrive one per frame, so this is what bounds a
+/// stalled queue or a wild position: a hundred pixels at
+/// [`MOUSE_LOOK_RADIANS_PER_PIXEL`], far more than a deliberate flick, and
+/// anything larger is that same quarter radian rather than a spin.
+pub const MAX_MOUSE_LOOK_PER_SAMPLE: f32 = 0.25;
+
+const _: () = assert!(MOUSE_LOOK_RADIANS_PER_PIXEL > 0.0 && MAX_MOUSE_LOOK_PER_SAMPLE > 0.0);
 
 /// A physical key the offline scene reacts to.
 ///
@@ -531,6 +558,12 @@ pub struct Client {
     world: PlayWorld,
     motion: Motion,
     look: LookKeys,
+    /// Whether the primary button is held for drag look.
+    dragging: bool,
+    /// The last pointer position of the current drag, in window logical pixels.
+    /// `None` until the first position after the press: that one is only a
+    /// reference, so a drag never turns the view by a stale jump.
+    drag_from: Option<(f32, f32)>,
     /// Downward speed gravity has built up; zero while standing on a slab.
     fall_speed: f32,
 }
@@ -547,6 +580,8 @@ impl Client {
             world,
             motion,
             look: LookKeys::default(),
+            dragging: false,
+            drag_from: None,
             fall_speed: 0.0,
         }
     }
@@ -596,6 +631,88 @@ impl Client {
     pub fn clear_held(&mut self) {
         self.motion.clear_held();
         self.look.clear();
+    }
+
+    /// Whether the left button is held for drag look.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// Starts or ends a drag-look press.
+    ///
+    /// Only the primary button and only while playing: in the menu a press and
+    /// release are the painted screen's own, so nothing is dragged there.
+    /// Every press and release drops the stored position, so the next motion is
+    /// a fresh reference rather than a turn from wherever the pointer was
+    /// before. Returns whether the scene consumed the press.
+    pub fn drag_button(&mut self, button: UiMouseButton, pressed: bool) -> bool {
+        if self.view != View::Scene || button != UiMouseButton::Primary {
+            return false;
+        }
+        self.dragging = pressed;
+        self.drag_from = None;
+        true
+    }
+
+    /// Routes one pointer position to drag look, in window logical pixels.
+    ///
+    /// The first position of a drag, after a press, a leave or a lost focus, is
+    /// only a reference: no turn comes out of an absent or stale sample, so
+    /// starting a drag or coming back to the window cannot jump the view. Later
+    /// positions turn the view by their difference from the previous one, and
+    /// that difference is bounded and finite-checked before it is applied.
+    /// Non-finite positions reset the reference instead of poisoning it.
+    /// Returns whether the view changed.
+    pub fn drag_moved(&mut self, x: f32, y: f32) -> bool {
+        if self.view != View::Scene || !self.is_dragging() {
+            return false;
+        }
+        if !x.is_finite() || !y.is_finite() {
+            self.drag_from = None;
+            return false;
+        }
+        let Some((from_x, from_y)) = self.drag_from.replace((x, y)) else {
+            return false;
+        };
+        self.turn_by(x - from_x, y - from_y)
+    }
+
+    /// Ends an in-progress drag without turning anything.
+    ///
+    /// The release, leaving the window, a lost focus and Escape all come here,
+    /// so no part of a finished press can keep looking.
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+        self.drag_from = None;
+    }
+
+    /// The window lost focus: release every held key and end any drag.
+    ///
+    /// A background window must not keep the walker moving or the view
+    /// turning after the player has looked away.
+    pub fn lost_focus(&mut self) {
+        self.clear_held();
+        self.end_drag();
+    }
+
+    /// Turns the view from one relative drag sample, in logical pixels.
+    ///
+    /// Moving the pointer right turns the view right and moving it down looks
+    /// down. Only while playing: outside that the pointer belongs to the menu
+    /// and this changes nothing. Non-finite samples are ignored and each axis
+    /// is clipped to [`MAX_MOUSE_LOOK_PER_SAMPLE`], so a wild sample cannot
+    /// spin the view. Returns whether the view changed.
+    fn turn_by(&mut self, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        // Positive yaw turns left, so pointer motion to the right is the
+        // negative axis; positive pitch looks up, so downward motion is too.
+        let yaw = (-dx * MOUSE_LOOK_RADIANS_PER_PIXEL)
+            .clamp(-MAX_MOUSE_LOOK_PER_SAMPLE, MAX_MOUSE_LOOK_PER_SAMPLE);
+        let pitch = (-dy * MOUSE_LOOK_RADIANS_PER_PIXEL)
+            .clamp(-MAX_MOUSE_LOOK_PER_SAMPLE, MAX_MOUSE_LOOK_PER_SAMPLE);
+        self.motion.look(yaw, pitch)
     }
 
     /// The downward speed gravity has built up, in world units per second.
@@ -711,18 +828,35 @@ impl Client {
     pub fn handle(&mut self, event: InputEvent) -> Option<Command> {
         match self.view {
             View::Scene => {
-                if let InputEvent::Key {
-                    key: UiKey::Escape,
-                    pressed: true,
-                } = event
-                {
-                    self.view = View::Menu;
-                    self.clear_held();
-                }
-                // Resizes still reach the menu so it comes back laid out for
-                // the window's current size; everything else is inert here.
-                if let InputEvent::Resize { .. } = event {
-                    self.menu.handle(event);
+                match event {
+                    InputEvent::Key {
+                        key: UiKey::Escape,
+                        pressed: true,
+                    } => {
+                        // Escape leaves the scene; an in-progress drag ends
+                        // with it, and the menu gets its own pointer semantics
+                        // back. The stored pointer position is from before
+                        // Play, so the hover is dropped as well.
+                        self.end_drag();
+                        self.view = View::Menu;
+                        self.clear_held();
+                        self.menu.handle(InputEvent::PointerLeft);
+                    }
+                    // The scene's pointer input is drag look and nothing else:
+                    // it never reaches the menu and never moves the walker.
+                    InputEvent::PointerMoved { x, y } => {
+                        self.drag_moved(x, y);
+                    }
+                    InputEvent::PointerButton { button, pressed } => {
+                        self.drag_button(button, pressed);
+                    }
+                    InputEvent::PointerLeft => self.end_drag(),
+                    // Resizes still reach the menu so it comes back laid out
+                    // for the window's current size.
+                    InputEvent::Resize { .. } => {
+                        self.menu.handle(event);
+                    }
+                    InputEvent::Key { .. } => {}
                 }
                 None
             }
@@ -1177,10 +1311,12 @@ impl ApplicationHandler for App<'_> {
             }
             WindowEvent::Focused(focused) => {
                 if !focused {
-                    // Key-up can be lost when the window loses focus; release
-                    // every held key so the walker does not keep moving.
+                    // Key-up can be lost when the window loses focus, and so
+                    // can a button release; stop the walker and any drag so the
+                    // player does not keep moving or turning after looking
+                    // away.
                     state.modifiers = ModifiersState::empty();
-                    state.client.clear_held();
+                    state.client.lost_focus();
                 }
                 // Time the window did not animate must not be replayed on the
                 // first frame after the change: gravity would apply a step the
@@ -1253,6 +1389,7 @@ fn preferred_format(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureFo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lithicraft::ui::{Button, Target};
 
     /// The collision world of the default smoke scene, which is what `--menu`
     /// plays.
@@ -1418,13 +1555,185 @@ mod tests {
     }
 
     #[test]
-    fn pointer_events_in_the_scene_do_nothing() {
+    fn drag_look_turns_the_view_only_with_the_button_held_in_the_scene() {
         let mut client = client();
-        press(&mut client, UiKey::Enter);
+        let start = client.motion().view();
+
+        // The menu keeps its own press and release: nothing is dragged there.
+        assert!(!client.drag_button(UiMouseButton::Primary, true));
+        assert!(!client.is_dragging());
+        assert!(!client.drag_moved(40.0, 0.0));
+        assert_eq!(client.motion().view(), start);
+
+        // In the scene, motion without a held button is not look input.
+        assert_eq!(press(&mut client, UiKey::Enter), None);
+        assert!(!client.drag_moved(40.0, 40.0));
+        assert_eq!(client.motion().view(), start);
+        assert!(
+            !client.drag_button(UiMouseButton::Secondary, true),
+            "only the primary button drags the view"
+        );
+        assert!(!client.is_dragging());
+
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        assert!(client.is_dragging());
+        // The first position of a drag is a reference, not a turn: the pointer
+        // may be anywhere, including where it was before Play.
+        assert!(!client.drag_moved(200.0, 200.0));
+        assert_eq!(client.motion().view(), start);
+
+        assert!(client.drag_moved(240.0, 200.0));
+        let turned = client.motion().view();
+        assert!(
+            (start.yaw() - turned.yaw() - 40.0 * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() <= 1.0e-6,
+            "dragging right must turn right, got {} from {}",
+            turned.yaw(),
+            start.yaw()
+        );
+        assert_eq!(turned.pitch(), start.pitch());
+
+        assert!(client.drag_moved(240.0, 240.0));
+        let looked_down = client.motion().view();
+        assert!(
+            (start.pitch() - looked_down.pitch() - 40.0 * MOUSE_LOOK_RADIANS_PER_PIXEL).abs()
+                <= 1.0e-6,
+            "dragging down must look down"
+        );
+        assert_eq!(looked_down.yaw(), turned.yaw());
+
+        // Release ends the drag, and motion afterwards is not look input.
+        assert!(client.drag_button(UiMouseButton::Primary, false));
+        assert!(!client.is_dragging());
+        let before = client.motion().view();
+        assert!(!client.drag_moved(400.0, 400.0));
+        assert_eq!(client.motion().view(), before);
+    }
+
+    #[test]
+    fn a_drag_resets_on_leave_focus_escape_and_re_entry() {
+        let mut client = entering_scene();
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        assert!(!client.drag_moved(100.0, 100.0));
+        assert!(client.drag_moved(140.0, 100.0));
+
+        // Leaving the window ends the drag, and coming back cannot jump the
+        // view from the last position it saw.
+        assert_eq!(client.handle(InputEvent::PointerLeft), None);
+        assert!(!client.is_dragging());
+        let left = client.motion().view();
+        assert!(!client.drag_moved(640.0, 400.0));
+        assert_eq!(client.motion().view(), left);
+
+        // A new press takes a new reference, even if the old button state was
+        // never released.
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        assert!(!client.drag_moved(640.0, 400.0));
+        assert_eq!(client.motion().view(), left);
+        assert!(client.drag_moved(690.0, 400.0));
+        let turned = client.motion().view();
+        assert!((left.yaw() - turned.yaw() - 50.0 * MOUSE_LOOK_RADIANS_PER_PIXEL).abs() <= 1.0e-6);
+
+        // Focus loss ends it too, and the first position after is a reference.
+        client.lost_focus();
+        assert!(!client.is_dragging());
+        let focused = client.motion().view();
+        assert!(!client.drag_moved(900.0, 10.0));
+        assert_eq!(client.motion().view(), focused);
+
+        // Escape ends the drag with the scene; pointer motion in the menu is
+        // menu input again, not look.
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        assert!(!client.drag_moved(10.0, 10.0));
+        assert_eq!(press(&mut client, UiKey::Escape), None);
+        assert_eq!(client.view(), View::Menu);
+        assert!(!client.is_dragging());
+        let menu_view = client.motion().view();
+        assert!(!client.drag_moved(500.0, 500.0));
+        assert_eq!(client.motion().view(), menu_view);
+        assert!(!client.drag_button(UiMouseButton::Primary, true));
+    }
+
+    #[test]
+    fn a_drag_sample_rejects_bad_positions_and_is_bounded() {
+        let mut client = entering_scene();
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        assert!(!client.drag_moved(0.0, 0.0));
+
+        // A non-finite position drops the reference instead of poisoning the
+        // next difference.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!client.drag_moved(bad, 0.0));
+            assert!(!client.drag_moved(0.0, bad));
+        }
+        let start = client.motion().view();
+        assert_eq!(client.motion().view(), start);
+        assert!(
+            !client.drag_moved(0.0, 0.0),
+            "the bad positions left no reference to turn from"
+        );
+
+        // One sample turns at most MAX_MOUSE_LOOK_PER_SAMPLE per axis, so a
+        // stalled queue or a wild position cannot spin the view.
+        assert!(client.drag_moved(1.0e30, 0.0));
+        let yawed = client.motion().view();
+        assert!((start.yaw() - yawed.yaw() - MAX_MOUSE_LOOK_PER_SAMPLE).abs() <= 1.0e-6);
+
+        // A fresh press takes a new reference, and a sample exactly at the bound
+        // is applied in full rather than rounded away.
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        assert!(!client.drag_moved(0.0, 0.0));
+        let limit_pixels = MAX_MOUSE_LOOK_PER_SAMPLE / MOUSE_LOOK_RADIANS_PER_PIXEL;
+        let before = client.motion().view();
+        assert!(client.drag_moved(limit_pixels, 0.0));
+        let after = client.motion().view();
+        assert!((before.yaw() - after.yaw() - MAX_MOUSE_LOOK_PER_SAMPLE).abs() <= 1.0e-5);
+
+        // The same bound applies to pitch, which the motion model still clamps
+        // at its own limit.
+        assert!(client.drag_moved(limit_pixels, -1.0e30));
+        let pitched = client.motion().view();
+        assert!((pitched.pitch() - (after.pitch() + MAX_MOUSE_LOOK_PER_SAMPLE)).abs() <= 1.0e-6);
+        assert!(pitched.pitch() < lithicraft::offline_motion::PITCH_LIMIT);
+    }
+
+    #[test]
+    fn escape_returns_menu_pointer_semantics_after_a_drag() {
+        let mut client = client();
+        let play = client
+            .menu()
+            .layout()
+            .rect_of(Target::Button(Button::Play))
+            .expect("Play is laid out")
+            .center();
         assert_eq!(
-            client.handle(InputEvent::PointerMoved { x: 10.0, y: 10.0 }),
+            client.handle(InputEvent::PointerMoved {
+                x: play.x,
+                y: play.y,
+            }),
             None
         );
+        assert_eq!(client.menu().hovered(), Some(Target::Button(Button::Play)));
+        for pressed in [true, false] {
+            assert_eq!(
+                client.handle(InputEvent::PointerButton {
+                    button: UiMouseButton::Primary,
+                    pressed,
+                }),
+                None
+            );
+        }
+        assert_eq!(client.view(), View::Scene);
+
+        // In the scene a press is drag look, not a menu click, and motion
+        // without the button held is not look input.
+        assert_eq!(
+            client.handle(InputEvent::PointerMoved {
+                x: play.x,
+                y: play.y,
+            }),
+            None
+        );
+        assert!(!client.is_dragging());
         assert_eq!(
             client.handle(InputEvent::PointerButton {
                 button: UiMouseButton::Primary,
@@ -1432,7 +1741,38 @@ mod tests {
             }),
             None
         );
-        assert_eq!(client.view(), View::Scene);
+        assert!(client.is_dragging());
+        assert_eq!(
+            client.handle(InputEvent::PointerMoved {
+                x: play.x + 60.0,
+                y: play.y,
+            }),
+            None
+        );
+        assert_eq!(
+            client.view(),
+            View::Scene,
+            "a press in the scene never starts or quits anything"
+        );
+
+        assert_eq!(press(&mut client, UiKey::Escape), None);
+        assert_eq!(client.view(), View::Menu);
+        assert!(!client.is_dragging());
+        assert_eq!(
+            client.menu().hovered(),
+            None,
+            "the menu must not come back hovering where the cursor used to be"
+        );
+
+        // And the menu really is clickable again.
+        assert_eq!(
+            client.handle(InputEvent::PointerMoved {
+                x: play.x,
+                y: play.y,
+            }),
+            None
+        );
+        assert_eq!(client.menu().hovered(), Some(Target::Button(Button::Play)));
     }
 
     #[test]
@@ -2014,9 +2354,12 @@ mod tests {
         let pose = client.motion().position();
         let view = client.motion().view();
 
-        // Focus loss: movement and look stop, pose and view stay put.
-        client.clear_held();
+        // Focus loss: movement and look stop, pose and view stay put, and a
+        // drag ends rather than continuing after the player looks away.
+        assert!(client.drag_button(UiMouseButton::Primary, true));
+        client.lost_focus();
         assert!(!client.motion().is_held(MoveKey::Forward));
+        assert!(!client.is_dragging());
         assert!(!client.advance(0.5));
         assert_eq!(client.motion().position(), pose);
         assert_eq!(client.motion().view(), view);
