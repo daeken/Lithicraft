@@ -1,6 +1,7 @@
 //! End-to-end stdio test: spawn the real server binary, speak MCP over pipes,
-//! render both synthetic scenes on Metal, and verify the returned PNG against
-//! the structured result independently of the server's own numbers.
+//! render both synthetic scenes on this platform's primary wgpu backend (Metal
+//! on macOS), and verify the returned PNG against the structured result
+//! independently of the server's own numbers.
 //!
 //! Nothing is mocked here: this is the same handshake an MCP client performs,
 //! the same renderer the `lithicraft` binary runs, and the image is decoded from
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use lithicraft_mcp::base64;
 use lithicraft_mcp::pixels::{MarkerSignature, marker_stats};
-use lithicraft_mcp::render::OffscreenImage;
+use lithicraft_mcp::render::{OffscreenImage, primary_backend_name};
 use lithicraft_mcp::render_slice::{DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_MARKER_PIXELS};
 use lithicraft_mcp::scene::Scene;
 
@@ -313,7 +314,7 @@ fn real_handshake_lists_and_renders_both_synthetic_scenes() {
             Some(u64::from(DEFAULT_HEIGHT))
         );
         assert_eq!(structured["self_check"], "passed");
-        assert_eq!(structured["backend"], "Metal");
+        assert_eq!(structured["backend"], primary_backend_name());
         assert!(
             structured["adapter"]
                 .as_str()

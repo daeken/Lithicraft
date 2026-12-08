@@ -231,7 +231,12 @@ fn create_private_dir() -> anyhow::Result<PathBuf> {
 }
 
 /// Atomic, non-recursive directory creation with mode `0700` on Unix.
+///
+/// The mode is Unix-only: on Windows `DirBuilder` has no permission argument,
+/// so the directory inherits its parent's ACLs and there is no owner-only
+/// guarantee. `mode` is still set where the platform has it.
 fn create_dir_private(path: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -386,10 +391,10 @@ mod tests {
         let error = create_dir_private(&existing).expect_err("an existing dir must not be reused");
         assert_eq!(error.kind(), ErrorKind::AlreadyExists);
 
-        let link = unique_dir("link");
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let link = unique_dir("link");
             symlink(&existing, &link).unwrap();
             let error =
                 create_dir_private(&link).expect_err("a symlink must not be followed or reused");

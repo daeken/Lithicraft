@@ -6,7 +6,9 @@ Lithicraft's existing synthetic renderer. It exposes the stateless
 (`default` and `marker-moved`), plus five typed session tools
 (`session_open`, `session_state`, `session_input`, `session_frame`,
 `session_close`) over one bounded, deterministic synthetic-fixture session per
-host. Every picture comes from the client's own wgpu/Metal code.
+host. Every picture comes from the client's own wgpu code through the same
+per-OS primary backend the client uses (Metal on macOS, DX12 on Windows, Vulkan
+elsewhere); only the macOS/Metal path has been run and verified so far.
 
 ## Multi-controller model
 
@@ -76,7 +78,7 @@ What it is **not**, and does not claim:
 # build (standalone; never part of the root build)
 cargo build --offline --locked --manifest-path tools/lithicraft-mcp/Cargo.toml
 
-# quick real-Metal smoke outside the protocol: renders both scenes once
+# quick real-GPU smoke outside the protocol: renders both scenes once
 cargo run --offline --locked --manifest-path tools/lithicraft-mcp/Cargo.toml -- --selftest
 
 # serve MCP on stdio (what a client launches)
@@ -126,7 +128,7 @@ block):
 | --- | --- |
 | `ok` | `true`; tool failures use `isError: true` instead |
 | `scene`, `width`, `height` | What was rendered |
-| `adapter`, `backend` | wgpu adapter name and backend (expect `Metal` here) |
+| `adapter`, `backend` | wgpu adapter name and backend (the platform's primary backend: `Metal`, `Dx12` or `Vulkan`) |
 | `marker_pixels`, `marker_bbox` | The root self-check's pixel count and bbox |
 | `self_check` | `"passed"` |
 | `mesh_vertices`, `mesh_triangles` | Geometry actually drawn |
@@ -200,9 +202,12 @@ cargo clippy --offline --locked --manifest-path tools/lithicraft-mcp/Cargo.toml 
 cargo fmt --manifest-path tools/lithicraft-mcp/Cargo.toml --all -- --check
 ```
 
-Observed: 57 library tests, 3 binary tests and three end-to-end stdio tests
+Observed: 60 library tests, 3 binary tests and three end-to-end stdio tests
 pass; clippy and fmt are clean. The library tests include the root render
-modules' own tests, because those modules are compiled here by path.
+modules' own tests, because those modules are compiled here by path. The tool
+has also been compile-checked (`cargo clippy --all-targets -- -D warnings`, no
+linking and no run) for `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-gnu` and
+`x86_64-pc-windows-msvc`; that is compile evidence only.
 
 The end-to-end test (`tests/stdio_mcp.rs`) spawns the real binary, performs the
 real handshake, lists tools, and calls `render_scene` for **both** scenes at
@@ -213,7 +218,8 @@ saved file to be byte-identical to the inline image, and rejects a `command`
 argument and an unknown tool name without disturbing the session. A second
 end-to-end test starts the server with no `--out-dir`, renders one scene, and
 requires the reported file to sit in a plain (not symlinked) `lithicraft-mcp-<pid>-*`
-directory under the temp directory with mode `0700`.
+directory under the temp directory; the `0700` assertion in it is `cfg(unix)`,
+because Windows has no `0700` (see [Limits](#limits-and-open-questions)).
 
 The third end-to-end test (`two_independent_hosts_keep_separate_sessions_and_survive_a_kill`)
 launches **two server processes at once**, one per controller, each with its own
@@ -280,16 +286,25 @@ socket dependency, and the root package does not depend on this crate.
   makes the save fail instead of being truncated or followed. With `--out-dir`
   the operator's directory is still created on demand and symlinked operator
   directories still work, because the operator asked for that path; with the
-  default, the directory itself is created atomically (`mkdir`, mode `0700`)
-  directly under the temp directory at startup, so there is no shared
+  default, the directory itself is created atomically (`mkdir`, mode `0700` on
+  Unix) directly under the temp directory at startup, so there is no shared
   intermediate path to plant, and it is re-checked as a real directory before
   each save.
 
 ## Limits and open questions
 
-- Verified only on macOS arm64 with Metal and the wgpu 30 backend the client
-  already pins. The tool would need a different wgpu backend feature to run
-  elsewhere; that is not claimed.
+- **Platform evidence.** All three desktop wgpu backends are compiled in and
+  the instance is restricted to one per OS (Metal, DX12, Vulkan), but the tool
+  has only been *built and run* on macOS arm64 with Metal. The Linux/Vulkan and
+  Windows/DX12 paths compile; they have not been exercised on a GPU and no
+  result is claimed for them. A software adapter (WARP, lavapipe) would be
+  labelled as software if one were ever used.
+- **Evidence directory permissions are Unix-only.** The default private
+  directory is created with mode `0700` (`DirBuilder::mode`) only on Unix, and
+  the tests assert that only there. Windows has no `0700` equivalent: the
+  directory inherits its parent's ACLs, and this tool implements no ACL code, so
+  on Windows the directory is as private as the temp directory already is. Use
+  `--out-dir` with operator-chosen permissions if that is not enough.
 - One session slot per host process. There is no queue of sessions, no session
   listing, no hub and no cross-host channel; two controllers are two independent
   processes and nothing they do is visible to each other. No multiplayer,

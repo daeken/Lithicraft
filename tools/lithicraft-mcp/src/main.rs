@@ -2,7 +2,7 @@
 //!
 //! With no arguments this serves MCP on stdin/stdout. `--selftest` renders both
 //! existing synthetic scenes once and prints a human-readable report, which is
-//! the quickest way to check that the Metal path still works on this machine.
+//! the quickest way to check that the render path still works on this machine.
 //!
 //! Stdout is reserved for protocol messages while serving; every diagnostic goes
 //! to stderr.

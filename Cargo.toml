@@ -17,5 +17,8 @@ png = "0.18"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wgpu = { version = "30", default-features = false, features = ["metal", "std", "wgsl"] }
+# All three desktop backends are compiled so one source builds on macOS, Linux
+# and Windows; `src/render.rs` restricts each instance to the platform's primary
+# backend (Metal, Vulkan, DX12) so a machine never silently picks another API.
+wgpu = { version = "30", default-features = false, features = ["metal", "vulkan", "dx12", "std", "wgsl"] }
 winit = "0.30"

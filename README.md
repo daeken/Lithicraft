@@ -7,6 +7,8 @@ See the [parity roadmap](ROADMAP.md) and the [first compatibility milestone prop
 
 On macOS arm64, run `cargo run --locked`. This draws a synthetic scene, checks for the magenta marker, and saves `target/lithicraft-smoke.png`. Run `cargo run --locked -- --window` to view the same scene on a desktop. The smoke test uses no Minecraft assets or server data; it does not connect to a server.
 
+All three desktop wgpu backends are compiled, and each build uses one of them by platform: Metal on macOS, Direct3D 12 on Windows, Vulkan elsewhere. Only macOS/Metal has been run so far; the Linux and Windows paths compile but have not rendered here. A GPU test skips when no adapter is found, and `LITHICRAFT_REQUIRE_GPU=1` turns that skip into a failure.
+
 ## Try the client offline
 
 On macOS arm64, run `cargo run --locked -- --menu`. Select **Play** to open the local synthetic scene, use **WASD** to walk and the **arrow keys** to look, and press **Escape** to return to the menu. Walking stops at the slabs' side faces, and a walk off an edge falls under bounded gravity and lands on the next slab down when there is one; stepping off the fixture's outer edge respawns at the start rather than landing on an invisible floor. There is still no jumping, no server connection and no stock game assets.

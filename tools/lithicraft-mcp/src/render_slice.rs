@@ -103,8 +103,12 @@ pub fn render_scene(scene: &Scene, label: &str, width: u32, height: u32) -> Resu
     );
 
     let instance = render::create_instance();
-    let gpu = pollster::block_on(render::Gpu::init(&instance, None))
-        .context("initializing wgpu (is a Metal device available?)")?;
+    let gpu = pollster::block_on(render::Gpu::init(&instance, None)).with_context(|| {
+        format!(
+            "initializing wgpu (is a {} device available?)",
+            render::primary_backend_name()
+        )
+    })?;
     let camera = render::Camera::smoke();
     let mut renderer = render::Renderer::new(
         &gpu,
@@ -173,9 +177,11 @@ mod tests {
         const { assert!(MIN_HEIGHT < DEFAULT_HEIGHT && DEFAULT_HEIGHT < MAX_HEIGHT) };
     }
 
-    /// A real Metal render of both allowed scenes. This is the same smoke the
-    /// `lithicraft` binary runs; it is slower than the protocol tests, so it is
-    /// the only unit test that touches the GPU.
+    /// A real GPU render of both allowed scenes through this platform's primary
+    /// backend (Metal on macOS, DX12 on Windows, Vulkan elsewhere). This is the
+    /// same smoke the `lithicraft` binary runs; it is slower than the protocol
+    /// tests, so it is the only unit test that touches the GPU. The test name is
+    /// kept because `.github/workflows/ci.yml` filters GPU tests by exact name.
     #[test]
     fn renders_both_scenes_on_metal() {
         for kind in SceneKind::ALL {
@@ -187,10 +193,11 @@ mod tests {
             );
             assert!(outcome.stats.looks_like_marker(MIN_MARKER_PIXELS));
             assert!(outcome.png.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
-            assert!(
-                outcome.backend.contains("Metal"),
-                "backend was {}",
-                outcome.backend
+            assert_eq!(
+                outcome.backend,
+                render::primary_backend_name(),
+                "adapter {} did not render on this platform's primary backend",
+                outcome.adapter
             );
         }
     }

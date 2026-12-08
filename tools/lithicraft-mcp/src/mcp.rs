@@ -38,7 +38,7 @@ const INSTRUCTIONS: &str = "Local, opt-in MCP over stdio for Lithicraft's \
     synthetic render smoke slice. One server process is one controller host: it \
     exposes the stateless `render_scene` tool and one bounded synthetic-fixture \
     session (`session_open`, `session_state`, `session_input`, `session_frame`, \
-    `session_close`). Both render through the client's real wgpu/Metal renderer \
+    `session_close`). Both render through the client's real wgpu renderer \
     and return a PNG plus structured result. There is no network access, game \
     server, shared world, player identity, stock asset or Bedrock compatibility \
     claim; inputs are a scene or slab choice and a bounded image size.";
@@ -320,7 +320,7 @@ fn render_scene_tool() -> Value {
     json!({
             "name": "render_scene",
             "title": "Render a synthetic Lithicraft scene",
-            "description": "Renders one of Lithicraft's two existing synthetic smoke scenes through the client's own wgpu/Metal renderer and returns the PNG plus a structured result. Local and opt-in: the only inputs are a scene name (an enum) and a bounded image size; there is no command, path, URL or network option.",
+            "description": "Renders one of Lithicraft's two existing synthetic smoke scenes through the client's own wgpu renderer and returns the PNG plus a structured result. Local and opt-in: the only inputs are a scene name (an enum) and a bounded image size; there is no command, path, URL or network option.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -536,7 +536,7 @@ fn session_frame_tool() -> Value {
     json!({
         "name": "session_frame",
         "title": "Render this session's fixture frame",
-        "description": "Renders the open session's deterministic fixture viewpoint through the client's own wgpu/Metal renderer and returns the PNG plus typed session state. The screenshot is per session: the evidence file name carries the opaque launch and session ids. Only a bounded image size can be chosen.",
+        "description": "Renders the open session's deterministic fixture viewpoint through the client's own wgpu renderer and returns the PNG plus typed session state. The screenshot is per session: the evidence file name carries the opaque launch and session ids. Only a bounded image size can be chosen.",
         "inputSchema": {
             "type": "object",
             "properties": {

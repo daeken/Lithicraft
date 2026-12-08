@@ -28,10 +28,33 @@ pub const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Rendering backend this slice targets (Metal on macOS arm64).
-pub const BACKENDS: wgpu::Backends = wgpu::Backends::METAL;
+/// Backends this build restricts its instance to: exactly one, chosen by OS.
+///
+/// The three desktop backends are all compiled in (see `Cargo.toml`), so the
+/// same source builds on macOS, Linux and Windows, but a machine never picks a
+/// different API than the one this platform is tested with: Metal on macOS,
+/// Direct3D 12 on Windows, Vulkan everywhere else.
+pub const BACKENDS: wgpu::Backends = if cfg!(target_os = "macos") {
+    wgpu::Backends::METAL
+} else if cfg!(windows) {
+    wgpu::Backends::DX12
+} else {
+    wgpu::Backends::VULKAN
+};
 
 const SHADER: &str = include_str!("shaders/chunk.wgsl");
+
+/// Name of [`BACKENDS`] exactly as wgpu's `Backend` debug prints it (`Metal`,
+/// `Vulkan`, `Dx12`), for diagnostics and tests that must not hard-code one OS.
+pub const fn primary_backend_name() -> &'static str {
+    if BACKENDS.contains(wgpu::Backends::METAL) {
+        "Metal"
+    } else if BACKENDS.contains(wgpu::Backends::DX12) {
+        "Dx12"
+    } else {
+        "Vulkan"
+    }
+}
 
 /// Creates a wgpu instance restricted to [`BACKENDS`].
 pub fn create_instance() -> wgpu::Instance {
@@ -68,7 +91,12 @@ impl Gpu {
                 apply_limit_buckets: false,
             })
             .await
-            .context("no wgpu adapter available for the Metal backend")?;
+            .with_context(|| {
+                format!(
+                    "no wgpu adapter available for the {} backend",
+                    primary_backend_name()
+                )
+            })?;
         let adapter_info = adapter.get_info();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -403,7 +431,7 @@ pub fn align_to(value: u32, alignment: u32) -> u32 {
 /// Renders the mesh into an offscreen texture and reads the pixels back.
 ///
 /// This needs no window, surface, or event loop, so it works over SSH and in
-/// tests as long as a Metal adapter is present.
+/// tests as long as an adapter for the platform's primary backend is present.
 pub fn render_offscreen(
     gpu: &Gpu,
     renderer: &mut Renderer,
@@ -603,17 +631,71 @@ mod tests {
         assert_eq!(align_to(960 * 4, 256), 3840);
     }
 
+    /// The instance is restricted to exactly one backend, and it is the one the
+    /// current OS is supposed to use. Runs without a GPU, so a lane on another
+    /// OS fails here if the per-OS choice or the manifest feature set drifts.
+    #[test]
+    fn primary_backend_is_one_platform_specific_api() {
+        assert_eq!(
+            BACKENDS.bits().count_ones(),
+            1,
+            "expected exactly one backend, got {BACKENDS:?}"
+        );
+        let expected = if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else if cfg!(windows) {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::VULKAN
+        };
+        assert_eq!(BACKENDS, expected, "wrong primary backend for this OS");
+
+        // Diagnostics and tests compare [`primary_backend_name`] against what
+        // wgpu prints for a real adapter, so those two must agree.
+        let backend = if BACKENDS.contains(wgpu::Backends::METAL) {
+            wgpu::Backend::Metal
+        } else if BACKENDS.contains(wgpu::Backends::DX12) {
+            wgpu::Backend::Dx12
+        } else {
+            wgpu::Backend::Vulkan
+        };
+        assert_eq!(primary_backend_name(), format!("{backend:?}"));
+    }
+
+    /// Whether the caller said a GPU is mandatory for this run. Unset (the CI
+    /// default) keeps the GPU tests self-skipping; `1` turns a missing adapter
+    /// or a fallback onto another backend into a hard failure.
+    fn gpu_required() -> bool {
+        matches!(std::env::var("LITHICRAFT_REQUIRE_GPU").as_deref(), Ok("1"))
+    }
+
     /// Renders both scenes on the GPU and checks that the offline oracle finds
     /// the marker where the scene data puts it, in the color the scene data
-    /// gives it. Skipped (not failed) on machines without a wgpu adapter, so it
-    /// stays a real check here and a no-op in GPU-less CI.
+    /// gives it, through an adapter on this platform's primary backend.
+    /// Skipped (not failed) on machines without a wgpu adapter, so it stays a
+    /// real check here and a no-op in GPU-less CI; `LITHICRAFT_REQUIRE_GPU=1`
+    /// makes that skip a failure instead.
     #[test]
     fn offscreen_marker_check_follows_scene_data() {
         let instance = create_instance();
         let Ok(gpu) = pollster::block_on(Gpu::init(&instance, None)) else {
-            eprintln!("skipping: no wgpu adapter available");
+            assert!(
+                !gpu_required(),
+                "LITHICRAFT_REQUIRE_GPU=1 but no wgpu adapter for the {} backend",
+                primary_backend_name()
+            );
+            eprintln!(
+                "skipping: no wgpu adapter available for the {} backend",
+                primary_backend_name()
+            );
             return;
         };
+        assert_eq!(
+            format!("{:?}", gpu.adapter_info.backend),
+            primary_backend_name(),
+            "adapter {:?} is not on this platform's primary backend",
+            gpu.adapter_info.name
+        );
 
         let (width, height) = (480, 270);
         let view_proj = Camera::smoke().view_proj(width as f32 / height as f32);
