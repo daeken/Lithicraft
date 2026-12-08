@@ -54,12 +54,10 @@
 //!
 //! # Testing
 //!
-//! The module is self-contained, so it can be tested without the rest of the
-//! client:
+//! Run the menu model and paint tests without opening a window:
 //!
 //! ```text
-//! rustc --edition 2024 --test src/ui/mod.rs -o target/ui-tests
-//! target/ui-tests
+//! cargo test --locked --offline --lib ui::
 //! ```
 
 #![forbid(unsafe_code)]

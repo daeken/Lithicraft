@@ -44,7 +44,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use lithicraft::offline_collision::{
@@ -552,7 +552,7 @@ impl Client {
 }
 
 /// The menu key a winit key means, if the menu routes it.
-fn menu_key(key: &Key) -> Option<UiKey> {
+fn menu_key(key: &Key, modifiers: ModifiersState) -> Option<UiKey> {
     match key {
         Key::Named(NamedKey::ArrowUp) => Some(UiKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(UiKey::Down),
@@ -561,6 +561,10 @@ fn menu_key(key: &Key) -> Option<UiKey> {
         Key::Named(NamedKey::Enter) => Some(UiKey::Enter),
         Key::Named(NamedKey::Space) => Some(UiKey::Space),
         Key::Named(NamedKey::Escape) => Some(UiKey::Escape),
+        Key::Named(NamedKey::Tab) if modifiers.shift_key() => Some(UiKey::BackTab),
+        Key::Named(NamedKey::Tab) => Some(UiKey::Tab),
+        Key::Named(NamedKey::Home) => Some(UiKey::Home),
+        Key::Named(NamedKey::End) => Some(UiKey::End),
         _ => None,
     }
 }
@@ -600,6 +604,7 @@ struct WindowState {
     painted: Option<((u32, u32), Scene)>,
     /// When the previous frame advanced the walker; `None` until the first.
     last_tick: Option<Instant>,
+    modifiers: ModifiersState,
 }
 
 impl WindowState {
@@ -658,6 +663,7 @@ impl WindowState {
             paints: 1,
             painted: Some((painted_size, painted)),
             last_tick: None,
+            modifiers: ModifiersState::empty(),
         })
     }
 
@@ -955,6 +961,7 @@ impl ApplicationHandler for App<'_> {
                 state.resize(size);
             }
             WindowEvent::RedrawRequested => self.frame(event_loop),
+            WindowEvent::ModifiersChanged(modifiers) => state.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 // While the scene is showing, physical movement and look keys
@@ -967,7 +974,7 @@ impl ApplicationHandler for App<'_> {
                     state.window.request_redraw();
                     return;
                 }
-                let Some(key) = menu_key(&event.logical_key) else {
+                let Some(key) = menu_key(&event.logical_key, state.modifiers) else {
                     return;
                 };
                 route(event_loop, state, InputEvent::Key { key, pressed });
@@ -975,6 +982,7 @@ impl ApplicationHandler for App<'_> {
             WindowEvent::Focused(false) => {
                 // Key-up can be lost when the window loses focus; release every
                 // held key so the walker does not keep moving.
+                state.modifiers = ModifiersState::empty();
                 state.client.clear_held();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1073,24 +1081,26 @@ mod tests {
 
     #[test]
     fn menu_keys_map_and_other_keys_do_not() {
-        assert_eq!(menu_key(&Key::Named(NamedKey::ArrowUp)), Some(UiKey::Up));
+        let empty = ModifiersState::empty();
+        for (named, expected) in [
+            (NamedKey::ArrowUp, UiKey::Up),
+            (NamedKey::ArrowDown, UiKey::Down),
+            (NamedKey::ArrowLeft, UiKey::Left),
+            (NamedKey::ArrowRight, UiKey::Right),
+            (NamedKey::Enter, UiKey::Enter),
+            (NamedKey::Space, UiKey::Space),
+            (NamedKey::Escape, UiKey::Escape),
+            (NamedKey::Tab, UiKey::Tab),
+            (NamedKey::Home, UiKey::Home),
+            (NamedKey::End, UiKey::End),
+        ] {
+            assert_eq!(menu_key(&Key::Named(named), empty), Some(expected));
+        }
         assert_eq!(
-            menu_key(&Key::Named(NamedKey::ArrowDown)),
-            Some(UiKey::Down)
+            menu_key(&Key::Named(NamedKey::Tab), ModifiersState::SHIFT),
+            Some(UiKey::BackTab)
         );
-        assert_eq!(
-            menu_key(&Key::Named(NamedKey::ArrowLeft)),
-            Some(UiKey::Left)
-        );
-        assert_eq!(
-            menu_key(&Key::Named(NamedKey::ArrowRight)),
-            Some(UiKey::Right)
-        );
-        assert_eq!(menu_key(&Key::Named(NamedKey::Enter)), Some(UiKey::Enter));
-        assert_eq!(menu_key(&Key::Named(NamedKey::Space)), Some(UiKey::Space));
-        assert_eq!(menu_key(&Key::Named(NamedKey::Escape)), Some(UiKey::Escape));
-        assert_eq!(menu_key(&Key::Named(NamedKey::Tab)), None);
-        assert_eq!(menu_key(&Key::Character("a".into())), None);
+        assert_eq!(menu_key(&Key::Character("a".into()), empty), None);
     }
 
     #[test]
