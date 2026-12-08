@@ -374,6 +374,7 @@ impl Renderer {
 }
 
 /// A rendered frame in memory, tightly packed RGBA8 (sRGB encoded).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OffscreenImage {
     pub width: u32,
     pub height: u32,
@@ -409,8 +410,32 @@ pub fn render_offscreen(
     width: u32,
     height: u32,
 ) -> Result<OffscreenImage> {
+    render_to_image(gpu, width, height, COLOR_FORMAT, |encoder, view| {
+        renderer.draw(gpu, encoder, view, width, height);
+    })
+}
+
+/// Renders into a fresh offscreen texture of `format`, runs `draw` against it,
+/// and reads the pixels back as tightly packed RGBA8.
+///
+/// `draw` may submit additional work to the encoder, but must target `view`.
+/// This is the shared readback path for the scene renderer and the menu
+/// presenter, so neither needs a window, surface or event loop of its own.
+pub fn render_to_image(
+    gpu: &Gpu,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    draw: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+) -> Result<OffscreenImage> {
     if width == 0 || height == 0 {
         bail!("offscreen size must be non-zero, got {width}x{height}");
+    }
+    let block = format
+        .block_copy_size(None)
+        .context("target format cannot be copied out of a texture")?;
+    if block != 4 {
+        bail!("expected a four-byte pixel format, got {format:?}");
     }
 
     let device = &gpu.device;
@@ -424,13 +449,13 @@ pub fn render_offscreen(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: COLOR_FORMAT,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let padded_bytes_per_row = align_to(width * 4, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let padded_bytes_per_row = align_to(width * block, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("offscreen-readback"),
         size: padded_bytes_per_row as u64 * height as u64,
@@ -441,7 +466,7 @@ pub fn render_offscreen(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("offscreen-encoder"),
     });
-    renderer.draw(gpu, &mut encoder, &view, width, height);
+    draw(&mut encoder, &view);
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -484,7 +509,7 @@ pub fn render_offscreen(
     let mapped = slice
         .get_mapped_range()
         .context("reading the mapped range")?;
-    let row_bytes = (width * 4) as usize;
+    let row_bytes = (width * block) as usize;
     let mut rgba = Vec::with_capacity(row_bytes * height as usize);
     for row in 0..height as usize {
         let start = row * padded_bytes_per_row as usize;

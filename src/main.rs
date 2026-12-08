@@ -11,9 +11,17 @@
 //! differs between them changes exactly its own pixels. It never falls back to
 //! the synthetic scene above.
 //!
+//! `--menu` swaps the smoke window for the offline client screen: the painted
+//! title/settings display list from `lithicraft::ui`, with Play entering the
+//! local synthetic scene and Escape backing out. `--menu --out PATH` renders
+//! that same menu offscreen through the same wgpu blit and checks its pixels.
+//!
 //! Nothing here talks to a Minecraft server: this slice exists to prove the
-//! render stack works on macOS arm64 before any protocol work depends on it.
+//! render stack works on macOS arm64 before any protocol work depends on it,
+//! and the menu is deliberately offline-only.
 
+mod menu_renderer;
+mod menu_window;
 mod mesh;
 mod pixels;
 mod render;
@@ -26,6 +34,8 @@ mod window;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+
+use lithicraft::ui::{Menu, Size, paint};
 
 use crate::scene::Scene;
 
@@ -42,6 +52,10 @@ fn main() -> Result<()> {
     let args = Args::parse()?;
     if args.voxel_fixture {
         return run_voxel_fixture(&args);
+    }
+    // The menu review render needs no scene geometry at all.
+    if args.mode == Mode::MenuOffscreen {
+        return run_menu_offscreen(&args);
     }
 
     let scene = args.scene.build();
@@ -85,7 +99,60 @@ fn main() -> Result<()> {
             };
             window::run(&mesh, options)
         }
+        Mode::Menu { max_frames } => {
+            let options = menu_window::Options {
+                size: args.size,
+                max_frames,
+                ..menu_window::Options::default()
+            };
+            menu_window::run(&mesh, options)
+        }
+        Mode::MenuOffscreen => unreachable!("handled before the scene is built"),
     }
+}
+
+/// Renders the offline title screen through the window's own blit path and
+/// writes it to `--out`.
+///
+/// This is the headless review of the menu. The pixels come from the texture and
+/// colour-space path the window uses, not from the CPU paint alone, and the
+/// palette check fails the run if the blit drifted from the paint.
+fn run_menu_offscreen(args: &Args) -> Result<()> {
+    let (width, height) = args.size;
+    let instance = render::create_instance();
+    let gpu = pollster::block_on(render::Gpu::init(&instance, None))
+        .context("initializing wgpu (is a Metal device available?)")?;
+    println!(
+        "adapter: {} ({:?}, {:?})",
+        gpu.adapter_info.name, gpu.adapter_info.backend, gpu.adapter_info.device_type
+    );
+
+    let menu = Menu::new(Size {
+        width: width as f32,
+        height: height as f32,
+    });
+    let painted = paint::render_scene(&menu.scene(), width, height);
+    let rendered = menu_renderer::render_offscreen(&gpu, &painted)?;
+    pixels::write_png(&args.out, &rendered)?;
+
+    let report = menu_renderer::palette_report(&rendered);
+    println!(
+        "menu: painted and blitted the title screen at {width}x{height} -> {}",
+        args.out.display()
+    );
+    println!(
+        "menu: palette check: {} pixels, {} outside tolerance {} (max channel distance {})",
+        report.pixels,
+        report.outside,
+        menu_renderer::PALETTE_TOLERANCE,
+        report.max_distance
+    );
+    ensure!(
+        report.is_lossless(),
+        "the menu blit does not match the paint palette: {report:?}"
+    );
+    println!("menu OK (offline only: no server, no session, no game assets)");
+    Ok(())
 }
 
 fn run_offscreen(args: &Args, scene: &Scene, mesh: &mesh::Mesh) -> Result<()> {
@@ -145,9 +212,12 @@ fn run_offscreen(args: &Args, scene: &Scene, mesh: &mesh::Mesh) -> Result<()> {
 /// failure to decode or render the fixture cannot quietly turn into the smoke
 /// image.
 fn run_voxel_fixture(args: &Args) -> Result<()> {
-    if matches!(args.mode, Mode::Window { .. }) {
+    if matches!(
+        args.mode,
+        Mode::Window { .. } | Mode::Menu { .. } | Mode::MenuOffscreen
+    ) {
         bail!(
-            "--voxel-fixture is an offline check; it cannot be combined with --window or --frames"
+            "--voxel-fixture is an offline check; it cannot be combined with --window, --frames or --menu"
         );
     }
     if args.scene_given {
@@ -197,7 +267,15 @@ fn aspect(width: u32, height: u32) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Offscreen,
-    Window { max_frames: u32 },
+    Window {
+        max_frames: u32,
+    },
+    /// The offline menu in a window.
+    Menu {
+        max_frames: u32,
+    },
+    /// The offline menu blitted offscreen into `--out`.
+    MenuOffscreen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +321,12 @@ struct Args {
 
 impl Args {
     fn parse() -> Result<Self> {
+        Self::parse_from(std::env::args().skip(1))
+    }
+
+    /// Parses command-line arguments, without reading the process environment,
+    /// so tests can drive the same code path.
+    fn parse_from(argv: impl Iterator<Item = String>) -> Result<Self> {
         let mut args = Self {
             mode: Mode::Offscreen,
             scene: SceneChoice::Default,
@@ -252,16 +336,20 @@ impl Args {
             out: PathBuf::from(DEFAULT_OUT),
             out_given: false,
         };
-        let mut argv = std::env::args().skip(1);
+        let mut menu = false;
+        let mut window = false;
+        let mut max_frames = 0;
+        let mut argv = argv;
         while let Some(arg) = argv.next() {
             match arg.as_str() {
-                "--window" => args.mode = Mode::Window { max_frames: 0 },
+                "--menu" => menu = true,
+                "--window" => window = true,
                 "--frames" => {
                     let value = argv.next().context("--frames needs a frame count")?;
-                    let frames: u32 = value
+                    max_frames = value
                         .parse()
                         .with_context(|| format!("invalid --frames value {value:?}"))?;
-                    args.mode = Mode::Window { max_frames: frames };
+                    window = true;
                 }
                 "--scene" => {
                     let value = argv.next().context("--scene needs a name")?;
@@ -284,6 +372,20 @@ impl Args {
                 other => bail!("unknown argument {other:?} (try --help)"),
             }
         }
+
+        // `--menu --out` means "review the menu headlessly"; plain `--menu`
+        // opens the window. Without either flag the smoke render is unchanged.
+        args.mode = if menu {
+            if args.out_given {
+                Mode::MenuOffscreen
+            } else {
+                Mode::Menu { max_frames }
+            }
+        } else if window {
+            Mode::Window { max_frames }
+        } else {
+            Mode::Offscreen
+        };
         Ok(args)
     }
 }
@@ -313,8 +415,13 @@ fn print_usage() {
                             its own pixels (writes the marker, plain and diff\n\
                             PNGs; --out names the marker frame)\n\
            --window         Render into a window instead of a PNG\n\
-           --frames <n>     With --window, exit after n frames (0 = until closed)\n\
-           -h, --help       Show this help\n",
+           --menu           Show the offline menu in a window (no server)\n\
+           --frames <n>     With --window or --menu, exit after n frames\n\
+                            (0 = until closed)\n\
+           -h, --help       Show this help\n\n\
+         With --menu, adding --out <path> renders the same menu offscreen\n\
+         through the window's blit path and checks its pixels instead of\n\
+         opening a window.\n",
         DEFAULT_SIZE.0, DEFAULT_SIZE.1
     );
 }
@@ -357,6 +464,61 @@ mod tests {
         assert_eq!(plain, PathBuf::from("out-plain.png"));
 
         assert!(fixture_paths(Path::new("..")).is_err());
+    }
+
+    fn parse(argv: &[&str]) -> Result<Args> {
+        Args::parse_from(argv.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn the_menu_flag_is_opt_in() {
+        // Existing smoke invocations keep their modes.
+        assert_eq!(parse(&[]).unwrap().mode, Mode::Offscreen);
+        assert_eq!(
+            parse(&["--window"]).unwrap().mode,
+            Mode::Window { max_frames: 0 }
+        );
+        assert_eq!(
+            parse(&["--frames", "12"]).unwrap().mode,
+            Mode::Window { max_frames: 12 }
+        );
+        assert_eq!(parse(&["--out", "a.png"]).unwrap().mode, Mode::Offscreen);
+
+        // The menu is a window unless an output path asks for a review render.
+        assert_eq!(
+            parse(&["--menu"]).unwrap().mode,
+            Mode::Menu { max_frames: 0 }
+        );
+        assert_eq!(
+            parse(&["--menu", "--frames", "3"]).unwrap().mode,
+            Mode::Menu { max_frames: 3 }
+        );
+        assert_eq!(
+            parse(&["--menu", "--out", "menu.png"]).unwrap().mode,
+            Mode::MenuOffscreen
+        );
+        assert_eq!(
+            parse(&["--out", "menu.png", "--menu", "--size", "640x360"])
+                .unwrap()
+                .size,
+            (640, 360)
+        );
+    }
+
+    #[test]
+    fn the_voxel_fixture_stays_out_of_the_menu_modes() {
+        let args = parse(&["--voxel-fixture", "--menu"]).unwrap();
+        assert!(run_voxel_fixture(&args).is_err());
+        let args = parse(&["--voxel-fixture", "--menu", "--out", "m.png"]).unwrap();
+        assert!(run_voxel_fixture(&args).is_err());
+    }
+
+    #[test]
+    fn the_menu_keeps_the_scene_choice_for_play() {
+        let args = parse(&["--menu", "--scene", "marker-moved"]).unwrap();
+        assert_eq!(args.mode, Mode::Menu { max_frames: 0 });
+        assert_eq!(args.scene.name(), "marker-moved");
+        assert!(args.scene_given);
     }
 
     #[test]

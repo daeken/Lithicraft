@@ -17,6 +17,11 @@
 //!   what a token looks like; a later user-supplied resource pack can map the
 //!   same tokens to its own textures and fonts without this module learning
 //!   about files, zip archives or pack formats.
+//! * **Out, pixels:** [`paint`] is a reference CPU rasteriser for a [`Scene`].
+//!   The client window presents its output, and the offscreen previews are the
+//!   same image, so review sees exactly what the window shows. It is original
+//!   artwork (palette and bitmap font) and takes no part in the semantic
+//!   boundary above.
 //!
 //! # Explicitly not implemented
 //!
@@ -48,6 +53,7 @@
 pub mod input;
 pub mod layout;
 pub mod mock;
+pub mod paint;
 pub mod scene;
 
 pub use input::{InputEvent, Key, MouseButton};
