@@ -9,6 +9,7 @@
 
 pub mod bedrock;
 pub mod offline_collision;
+pub mod offline_grounding;
 pub mod offline_motion;
 pub mod pack_localization;
 pub mod pack_texture;
