@@ -55,14 +55,17 @@
 //! The window surface is only ever configured at an extent the adapter accepts:
 //! [`ExtentGate`] checks the device's `max_texture_dimension_2d` and this
 //! example's own pixel budget before every `configure`, including the first one
-//! and the replay after a stale (`Lost`/`Outdated`) surface, so a refused extent
-//! is never resurrected by a surface error. A `--size` that cannot be drawn is an
-//! error before anything is configured; a resize that cannot be configured is
-//! refused, the last accepted extent stays, and a later resize that fits
-//! reconfigures. `--frames N` keeps its cap on redraws so a run with no desktop
-//! still terminates, but a capped run that never presented a frame exits nonzero,
-//! as does any window or draw failure: the event loop reports success when it
-//! exits, so the run carries its own failure out to the exit status.
+//! and the replay after an `Outdated` surface, so a refused extent is never
+//! resurrected by a surface error. A `--size` that cannot be drawn is an error
+//! before anything is configured; a resize that cannot be configured is refused,
+//! the last accepted extent stays, and a later resize that fits reconfigures. A
+//! `Lost` surface is terminal instead of replayed: wgpu 30 needs a new surface
+//! created from the window before anything can be drawn again, which this example
+//! does not do, so the run stops with that reason rather than looping over failed
+//! draws. `--frames N` keeps its cap on redraws so a run with no desktop still
+//! terminates, but a capped run that never presented a frame exits nonzero, as
+//! does any window or draw failure: the event loop reports success when it exits,
+//! so the run carries its own failure out to the exit status.
 //!
 //! # What this is not
 //!
@@ -1035,8 +1038,9 @@ pub enum ResizeDecision {
 /// The limits a window surface extent has to respect before it is configured.
 ///
 /// Everything the window does with an extent — the initial size, every resize,
-/// and the replay after a `Lost` or `Outdated` surface — goes through this gate,
-/// so the surface is only ever configured at a size the device accepted.
+/// and the replay after an `Outdated` surface — goes through this gate, so the
+/// surface is only ever configured at a size the device accepted. A `Lost`
+/// surface is not replayed at all: see [`WindowState::draw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtentGate {
     /// The device's `max_texture_dimension_2d`.
@@ -1295,16 +1299,22 @@ impl WindowState {
 
     /// Draws one frame. An occluded or stale surface is a skip, not an error.
     ///
-    /// `Lost` and `Outdated` replay `config`, which only ever holds an extent the
-    /// [`ExtentGate`] accepted: a stale surface cannot resurrect a refused size.
+    /// `Outdated` replays `config`, which only ever holds an extent the
+    /// [`ExtentGate`] accepted, so a stale surface cannot resurrect a refused
+    /// size. `Lost` is terminal instead: wgpu 30 wants a new surface created over
+    /// the window before anything can be drawn into it, and reconfiguring the old
+    /// one would turn a lost surface into a loop of failed draws.
     fn draw(&mut self) -> Result<bool> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                replayable(&self.gate, self.config.width, self.config.height)?;
                 self.surface.configure(&self.gpu.device, &self.config);
+                println!("hill: outdated surface reconfigured");
                 return Ok(false);
             }
+            wgpu::CurrentSurfaceTexture::Lost => return Err(lost_surface_error()),
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(false);
             }
@@ -1588,6 +1598,33 @@ impl ApplicationHandler for App {
             self.frame(event_loop);
         }
     }
+}
+
+/// Why a lost surface ends the run.
+///
+/// A reconfigure cannot repair it: wgpu 30 answers `Lost` by asking for a new
+/// surface created from the window, and this example does not recreate one. The
+/// message says so instead of leaving a loop of failed draws behind.
+fn lost_surface_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the hill window surface was lost; wgpu 30 needs a new surface created from the window \
+         before it can be drawn into again, which this example does not do — close the window and \
+         start the example again."
+    )
+}
+
+/// Whether an `Outdated` surface may be reconfigured at its current extent.
+///
+/// Fail closed: `config` is only ever an extent the gate accepted, so this cannot
+/// configure past a limit, and a config that somehow could not be replayed is an
+/// error rather than a silent reconfigure.
+fn replayable(gate: &ExtentGate, width: u32, height: u32) -> Result<()> {
+    gate.check(width, height).map_err(|why| {
+        anyhow::anyhow!(
+            "the surface is configured at {width}x{height}, which cannot be replayed: {}",
+            why.describe()
+        )
+    })
 }
 
 /// Picks an sRGB surface format when one is available, the same choice the
@@ -2159,8 +2196,8 @@ mod tests {
                     assert_eq!(why, gate.check(requested.0, requested.1).unwrap_err());
                 }
             }
-            // The invariant that keeps a Lost/Outdated replay honest: whatever
-            // the window would configure now is an extent the gate accepts.
+            // The invariant that keeps an `Outdated` replay honest: whatever the
+            // window would configure now is an extent the gate accepts.
             assert_eq!(gate.check(current.0, current.1), Ok(()));
         }
 
@@ -2170,6 +2207,53 @@ mod tests {
             "a resize that fits after a refusal has to be accepted: {accepted:?}"
         );
         assert_eq!(accepted.len(), 3, "only the two fitting requests moved it");
+    }
+
+    #[test]
+    fn a_lost_surface_is_terminal_and_says_what_it_needs() {
+        // `draw` returns this as its error, so a lost surface ends the run with a
+        // reason instead of being replayed like an occluded or outdated one.
+        let message = lost_surface_error().to_string();
+        assert!(message.contains("lost"), "{message}");
+        assert!(
+            message.contains("new surface created from the window"),
+            "the error says what wgpu 30 needs: {message}"
+        );
+        assert!(
+            message.contains("does not do"),
+            "the error says this run does not recreate it: {message}"
+        );
+        assert!(
+            message.contains("start the example again") && !message.contains("occluded"),
+            "a lost surface is not a skip that resolves itself: {message}"
+        );
+    }
+
+    #[test]
+    fn an_outdated_surface_replays_only_an_extent_the_gate_accepts() {
+        let gate = gate(512);
+        assert!(replayable(&gate, 300, 200).is_ok());
+        assert!(
+            replayable(&gate, 512, 512).is_ok(),
+            "the limit itself replays"
+        );
+
+        let refused = replayable(&gate, 900, 200).expect_err("past the device limit");
+        let message = format!("{refused:#}");
+        assert!(
+            message.contains("900x200") && message.contains("cannot be replayed"),
+            "the error names the configured extent: {message}"
+        );
+        assert!(
+            message.contains(
+                &ExtentRejection::TooWide {
+                    width: 900,
+                    max: 512
+                }
+                .describe()
+            ),
+            "the error carries the limit that refused it: {message}"
+        );
     }
 
     #[test]
