@@ -1,0 +1,220 @@
+# Lithicraft Linux Vulkan smoke: render the synthetic offline marker scene
+# offscreen on Ubuntu's packaged Mesa lavapipe, which is a *software* Vulkan
+# implementation, on a hosted ubuntu-24.04 runner.
+#
+# This lane is opt-in (`workflow_dispatch` only) and deliberately narrow.
+# What a green run proves, exactly:
+#  * The client's own offscreen smoke test
+#    (`render::tests::offscreen_marker_check_follows_scene_data`) renders both
+#    synthetic scenes through a Vulkan adapter, finds the marker where and in
+#    the color the scene data puts it, and proves the marker really moved, on
+#    Linux, with `LITHICRAFT_REQUIRE_GPU=1` so a missing adapter fails instead
+#    of skipping.
+#  * The build's backend choice is fail-closed too: the GPU-free unit test
+#    `render::tests::primary_backend_is_one_platform_specific_api` must run
+#    and pass first, and it asserts the instance is restricted to exactly one
+#    backend and that the backend is Vulkan on this target.
+#  * The adapter is software. The Vulkan loader is restricted, for the device
+#    enumeration and for the test process itself, to the single lavapipe ICD
+#    manifest installed by `mesa-vulkan-drivers` (`VK_DRIVER_FILES`, plus the
+#    deprecated `VK_ICD_FILENAMES` set to the same path for older loaders).
+#    `vulkaninfo --summary` must enumerate exactly one physical device, with
+#    `deviceType` = `PHYSICAL_DEVICE_TYPE_CPU` and `driverID` =
+#    `DRIVER_ID_MESA_LLVMPIPE`, or the lane fails before the smoke runs. The
+#    smoke then runs with `VK_LOADER_DEBUG=driver` and the log must show that
+#    process opening that same manifest, so "it rendered" and "it rendered on
+#    lavapipe" are both checked, not inferred from the package install.
+#  * Nothing else. This is software Vulkan on a hosted VM: not hardware
+#    Vulkan, not a vendor GPU driver, and not a desktop check - no window, no
+#    surface, no presentation, every pixel is read back offscreen. It is not
+#    Windows/D3D12 and not macOS/Metal, it says nothing about stock Minecraft
+#    Bedrock rendering, and it makes no server, network, identity or
+#    interoperability claim. The scene is synthetic fixture geometry; no stock
+#    assets are involved.
+#  * The software stack is whatever the runner's Ubuntu archive has that day.
+#    `mesa-vulkan-drivers`, `libvulkan1` and `vulkan-tools` are installed
+#    unpinned (no version is promised by the image), their versions and the
+#    enumerated device are printed and summarised, and a changed device type
+#    or driver ID fails closed instead of silently testing something else.
+#  * Locked, bounded, read-only. `cargo test --locked`; `permissions:
+#    contents: read`; no secrets, tokens, caches or remote fixtures; the only
+#    network traffic is the runner's apt archive, the pinned rustup toolchain
+#    and the locked crates from their public sources; the job and the smoke
+#    command are both time-bounded.
+#  * No existing lane changes meaning. `ci.yml` (macOS) stays the required
+#    lane and `portability.yml` stays compile-only and GPU-free; this file adds
+#    exactly one opt-in Linux software-Vulkan data point.
+
+name: Linux Vulkan (lavapipe) smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-vulkan-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.99.1"
+
+jobs:
+  lavapipe:
+    name: offscreen smoke on Mesa lavapipe (software Vulkan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version --verbose | tee "$RUNNER_TEMP/rustc-version.txt"
+          cargo --version
+          # src/render.rs picks the Vulkan backend for non-macOS/non-Windows
+          # targets; a runner whose native triple is not Linux would test a
+          # different choice, so refuse that here. (Read from a file: `grep
+          # -q` on a pipe can close it early and trip `pipefail`.)
+          if ! grep -qx 'host: x86_64-unknown-linux-gnu' "$RUNNER_TEMP/rustc-version.txt"; then
+            echo "::error::runner host triple is not x86_64-unknown-linux-gnu; this lane is only meaningful for the Linux Vulkan choice"
+            exit 1
+          fi
+
+      - name: Install Mesa lavapipe, the Vulkan loader and vulkaninfo
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 vulkan-tools
+          dpkg-query -W -f='${Package} ${Version}\n' \
+            mesa-vulkan-drivers libvulkan1 vulkan-tools | tee "$RUNNER_TEMP/software-vulkan-packages.txt"
+          {
+            echo '### Software Vulkan stack (Ubuntu 24.04 archive, unpinned)'
+            echo '```'
+            cat "$RUNNER_TEMP/software-vulkan-packages.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require the lavapipe ICD and a CPU-class Vulkan device
+        id: icd
+        run: |
+          set -euo pipefail
+          # The manifest filename has changed across noble's Mesa packaging
+          # revisions (`lvp_icd.x86_64.json` earlier, `lvp_icd.json` now), so
+          # it is discovered rather than assumed - and exactly one must match.
+          mapfile -t manifests < <(compgen -G '/usr/share/vulkan/icd.d/lvp_icd*.json' || true)
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one lavapipe ICD manifest in /usr/share/vulkan/icd.d, found ${#manifests[@]}"
+            ls -l /usr/share/vulkan/icd.d || true
+            exit 1
+          fi
+          manifest="${manifests[0]}"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          echo "lavapipe ICD manifest: $manifest"
+
+          summary="$RUNNER_TEMP/vulkaninfo-summary.txt"
+          # vulkaninfo warns about DISPLAY/XDG_RUNTIME_DIR on a session-less
+          # runner; neither is needed to enumerate an offscreen device, and
+          # only the device content below is treated as evidence.
+          VK_DRIVER_FILES="$manifest" \
+          VK_ICD_FILENAMES="$manifest" \
+            vulkaninfo --summary 2>&1 | tee "$summary"
+
+          devices=$(grep -cE '^GPU[0-9]+:' "$summary" || true)
+          if [ "$devices" -ne 1 ]; then
+            echo "::error::expected exactly one Vulkan physical device behind the pinned lavapipe ICD, found $devices"
+            exit 1
+          fi
+          require_device_line() {
+            if ! grep -qE "$1" "$summary"; then
+              echo "::error::$2"
+              exit 1
+            fi
+          }
+          require_device_line \
+            '^[[:space:]]*deviceType[[:space:]]*=[[:space:]]*PHYSICAL_DEVICE_TYPE_CPU[[:space:]]*$' \
+            'the pinned Vulkan device is not reported as PHYSICAL_DEVICE_TYPE_CPU; refusing to call this software Vulkan'
+          require_device_line \
+            '^[[:space:]]*driverID[[:space:]]*=[[:space:]]*DRIVER_ID_MESA_LLVMPIPE[[:space:]]*$' \
+            'the pinned Vulkan device is not DRIVER_ID_MESA_LLVMPIPE; refusing to call this software Vulkan'
+          require_device_line \
+            '^[[:space:]]*driverName[[:space:]]*=[[:space:]]*llvmpipe[[:space:]]*$' \
+            'the pinned Vulkan device is not the llvmpipe driver'
+
+          {
+            echo '### Pinned software Vulkan device (lavapipe)'
+            echo '```'
+            grep -E '^(GPU[0-9]+:|[[:space:]]*(apiVersion|driverVersion|deviceType|deviceName|driverID|driverName|driverInfo)[[:space:]]*=)' "$summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the smoke test binary
+        # Kept separate so a cold compile cannot be confused with a hung
+        # software rasterizer: this step is bounded at 20 minutes and the
+        # render below at 10, which still fails closed on a stall. `--no-run`
+        # builds the binary the next step runs.
+        run: |
+          set -euo pipefail
+          timeout 1200 cargo test --locked --bin lithicraft --no-run
+
+      - name: Offscreen marker smoke with LITHICRAFT_REQUIRE_GPU=1
+        env:
+          VK_DRIVER_FILES: ${{ steps.icd.outputs.manifest }}
+          VK_ICD_FILENAMES: ${{ steps.icd.outputs.manifest }}
+          # The loader debug trace is the per-process proof that the test (and
+          # not just vulkaninfo) opened the lavapipe ICD; it goes to the test's
+          # stderr, which --nocapture leaves in the log.
+          VK_LOADER_DEBUG: driver
+          LITHICRAFT_REQUIRE_GPU: "1"
+        run: |
+          set -euo pipefail
+          smoke_log="$RUNNER_TEMP/linux-vulkan-smoke.log"
+          backend_log="$RUNNER_TEMP/linux-vulkan-backend.log"
+
+          # Each test is selected by its exact full path, so the filter cannot
+          # pick a different test; a filter miss (zero tests) is caught by the
+          # result-line check instead of passing silently.
+          run_exact_test() {
+            local name="$1" log="$2" seconds="$3"
+            if ! timeout "$seconds" cargo test --locked --bin lithicraft -- \
+                --exact --test-threads=1 --nocapture "$name" 2>&1 | tee "$log"; then
+              echo "::error::$name failed"
+              return 1
+            fi
+            if ! grep -qE '^test result: ok\. 1 passed; 0 failed' "$log"; then
+              echo "::error::$name did not run exactly once and pass"
+              return 1
+            fi
+          }
+
+          # GPU-free: the wgpu instance this build creates is restricted to
+          # exactly one backend, and on Linux that backend is Vulkan.
+          run_exact_test render::tests::primary_backend_is_one_platform_specific_api "$backend_log" 60
+
+          # The render itself, on the pinned lavapipe ICD, with
+          # LITHICRAFT_REQUIRE_GPU=1 turning a missing adapter into a failure.
+          run_exact_test render::tests::offscreen_marker_check_follows_scene_data "$smoke_log" 600
+
+          if grep -q 'skipping: no wgpu adapter' "$smoke_log"; then
+            echo "::error::the smoke took its no-adapter skip path despite LITHICRAFT_REQUIRE_GPU=1"
+            exit 1
+          fi
+          if ! grep -qF "Found ICD manifest file $VK_DRIVER_FILES" "$smoke_log"; then
+            echo "::error::the smoke process did not log loading the pinned lavapipe ICD manifest $VK_DRIVER_FILES"
+            exit 1
+          fi
+          {
+            echo '### Smoke result'
+            echo '```'
+            grep -E '^(test result:|test render::tests::[^ ]+ \.\.\. ok)|Found ICD manifest file' "$smoke_log" || true
+            echo '```'
+            echo 'The GPU-free backend test passed first: exactly one compiled backend, Vulkan, on Linux.'
+            echo 'Synthetic offscreen pixels on Mesa lavapipe (software Vulkan); no hardware GPU, desktop, stock Bedrock or network claim.'
+          } >> "$GITHUB_STEP_SUMMARY"
