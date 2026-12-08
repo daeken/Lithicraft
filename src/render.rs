@@ -503,7 +503,9 @@ pub fn render_offscreen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::{CHUNKS, MARKER_CUBE_SIZE, MARKER_POLE_HEIGHT, MARKER_XZ, marker_foot_y};
+    use crate::mesh::Mesh;
+    use crate::pixels::{MarkerSignature, marker_stats};
+    use crate::scene::Scene;
 
     fn project(view_proj: &[[f32; 4]; 4], point: Vec3) -> [f32; 4] {
         let matrix = Mat4::from_cols_array_2d(view_proj);
@@ -528,29 +530,40 @@ mod tests {
         );
     }
 
+    fn scenes() -> [(&'static str, Scene); 2] {
+        [
+            ("default", Scene::default_smoke()),
+            ("marker-moved", Scene::moved_marker_fixture()),
+        ]
+    }
+
     #[test]
     fn camera_frames_every_slab_and_the_marker() {
         let view_proj = Camera::smoke().view_proj(16.0 / 9.0);
-        for chunk in &CHUNKS {
-            let [x, z] = chunk.center_xz();
-            assert_on_screen(&view_proj, Vec3::new(x, chunk.top_y, z), "slab center");
+        for (name, scene) in scenes() {
+            for slab in &scene.slabs {
+                let [x, z] = slab.center_xz();
+                assert_on_screen(
+                    &view_proj,
+                    Vec3::new(x, slab.top_y, z),
+                    &format!("{name}: slab center"),
+                );
+            }
+            let marker = scene.marker;
+            let cube_center = Vec3::new(
+                marker.x,
+                marker.cube_bottom_y() + marker.cube_size * 0.5,
+                marker.z,
+            );
+            assert_on_screen(&view_proj, cube_center, &format!("{name}: marker cube"));
         }
-        let cube_center = Vec3::new(
-            MARKER_XZ[0],
-            marker_foot_y() + MARKER_POLE_HEIGHT + MARKER_CUBE_SIZE * 0.5,
-            MARKER_XZ[1],
-        );
-        assert_on_screen(&view_proj, cube_center, "marker cube");
     }
 
     #[test]
     fn camera_projects_nearer_geometry_in_front() {
         let view_proj = Camera::smoke().view_proj(16.0 / 9.0);
-        let near = Vec3::new(
-            MARKER_XZ[0],
-            marker_foot_y() + MARKER_POLE_HEIGHT,
-            MARKER_XZ[1],
-        );
+        let scene = Scene::default_smoke();
+        let near = Vec3::new(scene.marker.x, scene.marker.cube_bottom_y(), scene.marker.z);
         let far = Vec3::new(0.0, 0.0, 0.0);
         let near_depth = project(&view_proj, near)[2] / project(&view_proj, near)[3];
         let far_depth = project(&view_proj, far)[2] / project(&view_proj, far)[3];
@@ -563,5 +576,69 @@ mod tests {
         assert_eq!(align_to(256, 256), 256);
         assert_eq!(align_to(257, 256), 512);
         assert_eq!(align_to(960 * 4, 256), 3840);
+    }
+
+    /// Renders both scenes on the GPU and checks that the offline oracle finds
+    /// the marker where the scene data puts it, in the color the scene data
+    /// gives it. Skipped (not failed) on machines without a wgpu adapter, so it
+    /// stays a real check here and a no-op in GPU-less CI.
+    #[test]
+    fn offscreen_marker_check_follows_scene_data() {
+        let instance = create_instance();
+        let Ok(gpu) = pollster::block_on(Gpu::init(&instance, None)) else {
+            eprintln!("skipping: no wgpu adapter available");
+            return;
+        };
+
+        let (width, height) = (480, 270);
+        let view_proj = Camera::smoke().view_proj(width as f32 / height as f32);
+        let render = |scene: &Scene| -> OffscreenImage {
+            let mesh = Mesh::from_scene(scene);
+            let mut renderer = Renderer::new(&gpu, COLOR_FORMAT, &mesh, view_proj);
+            render_offscreen(&gpu, &mut renderer, width, height).expect("offscreen render")
+        };
+
+        let default_scene = Scene::default_smoke();
+        let default_image = render(&default_scene);
+        let default_stats = marker_stats(
+            &default_image,
+            &MarkerSignature::new(default_scene.marker.color),
+        );
+        assert!(
+            default_stats.looks_like_marker(100),
+            "default scene marker not found: {default_stats:?}"
+        );
+
+        let fixture = Scene::moved_marker_fixture();
+        let fixture_image = render(&fixture);
+        let fixture_signature = MarkerSignature::new(fixture.marker.color);
+        let moved_stats = marker_stats(&fixture_image, &fixture_signature);
+        assert!(
+            moved_stats.looks_like_marker(100),
+            "moved marker not found in its new color: {moved_stats:?}"
+        );
+
+        // No stale magenta anywhere: the old color looked for by the old
+        // hardcoded oracle is simply not in the picture any more.
+        let stale = marker_stats(
+            &fixture_image,
+            &MarkerSignature::new(default_scene.marker.color),
+        );
+        assert_eq!(
+            stale.count, 0,
+            "the default marker color is still on screen: {stale:?}"
+        );
+
+        // And the marker really did move on screen, by a lot.
+        let (default_center, moved_center) = (
+            default_stats.bbox.expect("default bbox").center(),
+            moved_stats.bbox.expect("moved bbox").center(),
+        );
+        let dx = default_center.0 - moved_center.0;
+        let dy = default_center.1 - moved_center.1;
+        assert!(
+            (dx * dx + dy * dy).sqrt() > (width as f32) * 0.1,
+            "marker did not move on screen: {default_center:?} vs {moved_center:?}"
+        );
     }
 }

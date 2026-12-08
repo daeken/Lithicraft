@@ -1,10 +1,8 @@
-//! Synthetic, original geometry for the rendering smoke test.
+//! Triangle geometry for the rendering smoke test.
 //!
-//! The scene is generated in code from a handful of constants: four flat-topped
-//! opaque chunk slabs on a 2x2 grid, plus a high-contrast marker (a pole with a
-//! cube on top) sitting on the tallest slab. There are no textures, no asset
-//! files, and nothing here depends on the Bedrock protocol layer, so the
-//! renderer can be exercised and verified on its own.
+//! [`Mesh::from_scene`] is the only constructor: every position, normal and
+//! color is derived from [`crate::scene::Scene`] data, so changing the scene
+//! changes the mesh and nothing here falls back to a hardcoded layout.
 //!
 //! `Vertex` is deliberately free of `wgpu` types: the matching vertex buffer
 //! layout lives in [`crate::render`], and every test in this module runs without
@@ -14,11 +12,14 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 
-/// Width and depth of a single chunk slab, in world units.
-pub const CHUNK_SIZE: f32 = 16.0;
+use crate::scene::{Marker, Scene, Slab};
 
-/// Y coordinate of the bottom of every slab.
-pub const SLAB_BOTTOM_Y: f32 = -2.0;
+/// How much of the top color the slab side faces keep.
+pub const SLAB_SIDE_SHADE: f32 = 0.62;
+/// How much of the marker color the pole side faces keep.
+pub const MARKER_POLE_SIDE_SHADE: f32 = 0.70;
+/// How much of the marker color the cube side faces keep.
+pub const MARKER_CUBE_SIDE_SHADE: f32 = 0.80;
 
 /// A single interleaved vertex, uploaded straight to the GPU.
 #[repr(C)]
@@ -27,104 +28,6 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color: [f32; 4],
-}
-
-/// One flat-topped opaque chunk slab, identified by its corner and top height.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ChunkSpec {
-    pub origin_x: f32,
-    pub origin_z: f32,
-    pub top_y: f32,
-    pub top_color: [f32; 4],
-}
-
-impl ChunkSpec {
-    /// Minimum corner of the slab's bounding box.
-    pub fn min(&self) -> [f32; 3] {
-        [self.origin_x, SLAB_BOTTOM_Y, self.origin_z]
-    }
-
-    /// Maximum corner of the slab's bounding box; the top face lies at `max()[1]`.
-    pub fn max(&self) -> [f32; 3] {
-        [
-            self.origin_x + CHUNK_SIZE,
-            self.top_y,
-            self.origin_z + CHUNK_SIZE,
-        ]
-    }
-
-    /// Center of the slab in the XZ plane.
-    #[allow(dead_code)] // used by the camera framing test in `render`
-    pub fn center_xz(&self) -> [f32; 2] {
-        [
-            self.origin_x + CHUNK_SIZE * 0.5,
-            self.origin_z + CHUNK_SIZE * 0.5,
-        ]
-    }
-
-    /// Whether a world-space XZ position lies within this slab's footprint.
-    pub fn contains_xz(&self, x: f32, z: f32) -> bool {
-        (self.origin_x..self.origin_x + CHUNK_SIZE).contains(&x)
-            && (self.origin_z..self.origin_z + CHUNK_SIZE).contains(&z)
-    }
-}
-
-/// The four chunk slabs of the smoke scene: a 2x2 grid with flat tops at
-/// different heights and slightly different colors, so the render shows depth
-/// and per-chunk identity at a glance.
-pub const CHUNKS: [ChunkSpec; 4] = [
-    ChunkSpec {
-        origin_x: 0.0,
-        origin_z: 0.0,
-        top_y: 0.0,
-        top_color: [0.42, 0.52, 0.33, 1.0],
-    },
-    ChunkSpec {
-        origin_x: CHUNK_SIZE,
-        origin_z: 0.0,
-        top_y: 2.0,
-        top_color: [0.55, 0.47, 0.35, 1.0],
-    },
-    ChunkSpec {
-        origin_x: 0.0,
-        origin_z: CHUNK_SIZE,
-        top_y: 1.0,
-        top_color: [0.33, 0.45, 0.42, 1.0],
-    },
-    ChunkSpec {
-        origin_x: CHUNK_SIZE,
-        origin_z: CHUNK_SIZE,
-        top_y: 4.0,
-        top_color: [0.50, 0.50, 0.53, 1.0],
-    },
-];
-
-/// XZ position of the marker, at the center of the tallest slab.
-pub const MARKER_XZ: [f32; 2] = [24.0, 24.0];
-
-/// Height of the marker pole above the slab top, in world units.
-pub const MARKER_POLE_HEIGHT: f32 = 6.0;
-
-/// Half width of the square marker pole, in world units.
-pub const MARKER_POLE_HALF_WIDTH: f32 = 0.25;
-
-/// Edge length of the marker cube, in world units.
-pub const MARKER_CUBE_SIZE: f32 = 2.4;
-
-/// Marker color: saturated magenta in linear space, chosen to contrast with
-/// every slab color and with the dark blue clear color.
-pub const MARKER_COLOR: [f32; 4] = [1.0, 0.08, 0.62, 1.0];
-
-/// The slab whose footprint contains `(x, z)`, if any.
-pub fn chunk_at(x: f32, z: f32) -> Option<&'static ChunkSpec> {
-    CHUNKS.iter().find(|chunk| chunk.contains_xz(x, z))
-}
-
-/// Surface height that the marker stands on.
-pub fn marker_foot_y() -> f32 {
-    chunk_at(MARKER_XZ[0], MARKER_XZ[1])
-        .map(|chunk| chunk.top_y)
-        .unwrap_or(SLAB_BOTTOM_Y)
 }
 
 /// An indexed triangle mesh ready to upload.
@@ -137,14 +40,14 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    /// Builds the smoke scene: chunk slabs first, then the marker.
-    pub fn build() -> Self {
+    /// Builds geometry for `scene`: one box per slab, then the marker.
+    pub fn from_scene(scene: &Scene) -> Self {
         let mut builder = MeshBuilder::default();
-        for chunk in &CHUNKS {
-            builder.push_chunk(chunk);
+        for slab in &scene.slabs {
+            builder.push_slab(slab);
         }
         let marker_start = builder.vertices.len();
-        builder.push_marker();
+        builder.push_marker(&scene.marker);
         let marker_end = builder.vertices.len();
         Self {
             vertices: builder.vertices,
@@ -156,9 +59,24 @@ impl Mesh {
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
+
+    /// Bounding box of the mesh, minimum and maximum corner.
+    pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut vertices = self.vertices.iter();
+        let first = vertices.next()?.position;
+        let mut min = first;
+        let mut max = first;
+        for vertex in vertices {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(vertex.position[axis]);
+                max[axis] = max[axis].max(vertex.position[axis]);
+            }
+        }
+        Some((min, max))
+    }
 }
 
-/// Incremental mesh assembly shared by the scene builders.
+/// Incremental mesh assembly.
 #[derive(Default, Debug)]
 struct MeshBuilder {
     vertices: Vec<Vertex>,
@@ -217,37 +135,37 @@ impl MeshBuilder {
         self.push_quad([x1, y0, z0], [0.0, dy, 0.0], [0.0, 0.0, dz], side_color);
     }
 
-    fn push_chunk(&mut self, chunk: &ChunkSpec) {
+    fn push_slab(&mut self, slab: &Slab) {
         self.push_box(
-            chunk.min(),
-            chunk.max(),
-            chunk.top_color,
-            shade(chunk.top_color, 0.62),
+            slab.min(),
+            slab.max(),
+            slab.top_color,
+            shade(slab.top_color, SLAB_SIDE_SHADE),
         );
     }
 
-    fn push_marker(&mut self) {
-        let [cx, cz] = MARKER_XZ;
-        let foot = marker_foot_y();
-        let half = MARKER_POLE_HALF_WIDTH;
-        let cube_half = MARKER_CUBE_SIZE * 0.5;
-        let cube_bottom = foot + MARKER_POLE_HEIGHT;
+    fn push_marker(&mut self, marker: &Marker) {
+        let [cx, cz] = [marker.x, marker.z];
+        let foot = marker.base_y;
+        let half = marker.pole_half_width;
+        let cube_half = marker.cube_size * 0.5;
+        let cube_bottom = marker.cube_bottom_y();
 
         self.push_box(
             [cx - half, foot, cz - half],
             [cx + half, cube_bottom, cz + half],
-            MARKER_COLOR,
-            shade(MARKER_COLOR, 0.7),
+            marker.color,
+            shade(marker.color, MARKER_POLE_SIDE_SHADE),
         );
         self.push_box(
             [cx - cube_half, cube_bottom, cz - cube_half],
             [
                 cx + cube_half,
-                cube_bottom + MARKER_CUBE_SIZE,
+                cube_bottom + marker.cube_size,
                 cz + cube_half,
             ],
-            MARKER_COLOR,
-            shade(MARKER_COLOR, 0.8),
+            marker.color,
+            shade(marker.color, MARKER_CUBE_SIDE_SHADE),
         );
     }
 }
@@ -291,9 +209,25 @@ fn normalize(a: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene;
+
+    /// Five quads per box (bottom omitted), four vertices and two triangles each.
+    const VERTICES_PER_BOX: usize = 5 * 4;
+    const TRIANGLES_PER_BOX: usize = 5 * 2;
+
+    fn scenes() -> Vec<(&'static str, Scene)> {
+        vec![
+            ("default", scene::Scene::default_smoke()),
+            ("moved-marker", scene::Scene::moved_marker_fixture()),
+        ]
+    }
 
     fn marker_vertices(mesh: &Mesh) -> &[Vertex] {
         &mesh.vertices[mesh.marker_vertices.clone()]
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
     }
 
     #[test]
@@ -304,9 +238,11 @@ mod tests {
     }
 
     #[test]
-    fn indices_are_in_range_and_triangles_are_whole() {
-        let mesh = Mesh::build();
-        assert!(!mesh.vertices.is_empty());
+    fn default_mesh_shape_is_unchanged() {
+        let mesh = Mesh::from_scene(&scene::Scene::default_smoke());
+        // Four slabs plus the marker's pole and cube.
+        assert_eq!(mesh.vertices.len(), 6 * VERTICES_PER_BOX);
+        assert_eq!(mesh.triangle_count(), 6 * TRIANGLES_PER_BOX);
         assert_eq!(mesh.indices.len() % 3, 0);
         for &index in &mesh.indices {
             assert!(
@@ -314,154 +250,204 @@ mod tests {
                 "index {index} out of range"
             );
         }
-        // Five quads per box (bottom omitted), two triangles per quad: the four
-        // slabs plus the pole and the cube.
-        assert_eq!(mesh.triangle_count(), 6 * 5 * 2);
-        assert_eq!(mesh.vertices.len(), 6 * 5 * 4);
+    }
+
+    #[test]
+    fn slab_count_and_layout_follow_scene_data() {
+        let mut scene = scene::Scene::default_smoke();
+        // Remove and add slabs: the mesh tracks the data both ways.
+        scene.slabs.pop();
+        let three = Mesh::from_scene(&scene);
+        assert_eq!(
+            three.triangle_count(),
+            3 * TRIANGLES_PER_BOX + 2 * TRIANGLES_PER_BOX,
+            "three slabs plus pole and cube"
+        );
+        assert_eq!(three.vertices.len(), (3 + 2) * VERTICES_PER_BOX);
+
+        scene.slabs.push(scene::Slab {
+            min_xz: [40.0, 40.0],
+            max_xz: [44.0, 44.0],
+            bottom_y: -8.0,
+            top_y: -4.0,
+            top_color: [0.2, 0.3, 0.4, 1.0],
+        });
+        let four = Mesh::from_scene(&scene);
+        assert_eq!(four.triangle_count(), 6 * TRIANGLES_PER_BOX);
+        let (min, max) = four.bounds().expect("non-empty mesh");
+        assert_eq!(min[0], 0.0);
+        assert_eq!(max[0], 44.0);
+        assert_eq!(min[1], -8.0);
+    }
+
+    #[test]
+    fn changing_a_slab_top_moves_that_top_face() {
+        let mut scene = scene::Scene::default_smoke();
+        let index = 1;
+        scene.slabs[index].top_y += 3.5;
+        scene.slabs[index].top_color = [0.9, 0.1, 0.1, 1.0];
+
+        let mesh = Mesh::from_scene(&scene);
+        let slab = scene.slabs[index];
+        // Slabs are emitted in order, five quads each, top quad first.
+        let start = index * VERTICES_PER_BOX;
+        let top_quad = &mesh.vertices[start..start + 4];
+        for vertex in top_quad {
+            assert!(
+                close(vertex.position[1], slab.top_y),
+                "top height follows data"
+            );
+            assert_eq!(vertex.normal, [0.0, 1.0, 0.0]);
+            assert_eq!(vertex.color, slab.top_color, "top color follows data");
+            assert!(vertex.position[0] >= slab.min_xz[0] && vertex.position[0] <= slab.max_xz[0]);
+            assert!(vertex.position[2] >= slab.min_xz[1] && vertex.position[2] <= slab.max_xz[1]);
+        }
     }
 
     #[test]
     fn every_triangle_has_area_and_agrees_with_its_normals() {
-        let mesh = Mesh::build();
-        for triangle in mesh.indices.as_chunks::<3>().0 {
-            let [a, b, c] = [
-                mesh.vertices[triangle[0] as usize],
-                mesh.vertices[triangle[1] as usize],
-                mesh.vertices[triangle[2] as usize],
-            ];
-            let geometric = cross(sub(b.position, a.position), sub(c.position, a.position));
-            let area = length(geometric) * 0.5;
-            assert!(
-                area > 1e-4,
-                "degenerate triangle {triangle:?} (area {area})"
-            );
+        for (name, scene) in scenes() {
+            let mesh = Mesh::from_scene(&scene);
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = [
+                    mesh.vertices[triangle[0] as usize],
+                    mesh.vertices[triangle[1] as usize],
+                    mesh.vertices[triangle[2] as usize],
+                ];
+                let geometric = cross(sub(b.position, a.position), sub(c.position, a.position));
+                let area = length(geometric) * 0.5;
+                assert!(
+                    area > 1e-4,
+                    "{name}: degenerate triangle {triangle:?} (area {area})"
+                );
 
-            let vertex_normal = normalize(add(add(a.normal, b.normal), c.normal));
-            let agreement = dot(normalize(geometric), vertex_normal);
-            assert!(
-                agreement > 0.99,
-                "winding disagrees with normals for {triangle:?} (dot {agreement})"
-            );
+                let vertex_normal = normalize(add(add(a.normal, b.normal), c.normal));
+                let agreement = dot(normalize(geometric), vertex_normal);
+                assert!(
+                    agreement > 0.99,
+                    "{name}: winding disagrees with normals for {triangle:?} (dot {agreement})"
+                );
+            }
         }
     }
 
     #[test]
     fn all_vertices_are_opaque_and_normals_are_unit() {
-        let mesh = Mesh::build();
-        for vertex in &mesh.vertices {
-            assert_eq!(vertex.color[3], 1.0, "non-opaque vertex color");
-            for channel in &vertex.color[..3] {
-                assert!((0.0..=1.0).contains(channel), "color out of range");
+        for (name, scene) in scenes() {
+            let mesh = Mesh::from_scene(&scene);
+            for vertex in &mesh.vertices {
+                assert_eq!(vertex.color[3], 1.0, "{name}: non-opaque vertex color");
+                for channel in &vertex.color[..3] {
+                    assert!((0.0..=1.0).contains(channel), "{name}: color out of range");
+                }
+                let len = length(vertex.normal);
+                assert!((len - 1.0).abs() < 1e-5, "{name}: normal length {len}");
+                assert!(vertex.position.iter().all(|c| c.is_finite()));
             }
-            let len = length(vertex.normal);
-            assert!((len - 1.0).abs() < 1e-5, "normal length {len}");
-            assert!(vertex.position.iter().all(|c| c.is_finite()));
         }
     }
 
     #[test]
-    fn chunk_tops_are_flat_quads_at_the_spec_height() {
-        let mesh = Mesh::build();
-        let chunk_range = 0..mesh.marker_vertices.start;
-        let chunk_vertices = &mesh.vertices[chunk_range];
+    fn mesh_bounds_match_scene_bounds() {
+        for (name, scene) in scenes() {
+            let mesh = Mesh::from_scene(&scene);
+            let (min, max) = mesh.bounds().expect("non-empty mesh");
+            assert_eq!(min, scene.min(), "{name}: minimum corner");
+            assert_eq!(max, scene.max(), "{name}: maximum corner");
+        }
+    }
 
-        for chunk in &CHUNKS {
-            let [x0, _, z0] = chunk.min();
-            let [x1, top, z1] = chunk.max();
-            let top_vertices: Vec<&Vertex> = chunk_vertices
+    #[test]
+    fn marker_geometry_follows_marker_data() {
+        let default = scene::Scene::default_smoke();
+        let fixture = scene::Scene::moved_marker_fixture();
+        let default_mesh = Mesh::from_scene(&default);
+
+        // The default scene still paints the original magenta marker where the
+        // original scene put it; nothing about the refactor changed the image.
+        let magenta = default.marker.color;
+        assert!(
+            marker_vertices(&default_mesh)
                 .iter()
-                .filter(|v| v.color == chunk.top_color)
-                .collect();
-            assert_eq!(top_vertices.len(), 4, "top quad vertex count");
-            for vertex in top_vertices {
-                assert_eq!(vertex.normal, [0.0, 1.0, 0.0], "top normal points up");
-                assert_eq!(vertex.position[1], top, "top face is flat");
-                let [x, _, z] = vertex.position;
-                assert!(x == x0 || x == x1, "top corner x {x} outside slab");
-                assert!(z == z0 || z == z1, "top corner z {z} outside slab");
-            }
-        }
-    }
+                .any(|v| v.color == magenta),
+            "default marker keeps its scene color"
+        );
 
-    #[test]
-    fn slabs_have_distinct_top_heights() {
-        let heights: Vec<f32> = CHUNKS.iter().map(|c| c.top_y).collect();
-        assert_eq!(heights.len(), 4);
-        for (i, a) in heights.iter().enumerate() {
-            for b in &heights[i + 1..] {
-                assert_ne!(a, b, "expected distinct slab heights for parallax cues");
-            }
-        }
-    }
-
-    #[test]
-    fn marker_sits_on_the_tallest_slab_and_is_painted_marker_color() {
-        let mesh = Mesh::build();
-        let tallest = CHUNKS.iter().map(|c| c.top_y).fold(f32::MIN, f32::max);
-        assert_eq!(marker_foot_y(), tallest);
-        assert!(chunk_at(MARKER_XZ[0], MARKER_XZ[1]).is_some());
-
+        let mesh = Mesh::from_scene(&fixture);
+        let (min, max) = (fixture.marker.min(), fixture.marker.max());
         let marker = marker_vertices(&mesh);
         assert!(!marker.is_empty());
-        let top = tallest + MARKER_POLE_HEIGHT + MARKER_CUBE_SIZE;
         for vertex in marker {
-            let [x, y, z] = vertex.position;
-            let [mx, mz] = MARKER_XZ;
-            let reach = MARKER_CUBE_SIZE * 0.5 + 1e-4;
-            assert!((x - mx).abs() <= reach, "marker x {x} outside footprint");
-            assert!((z - mz).abs() <= reach, "marker z {z} outside footprint");
-            assert!((tallest..=top).contains(&y), "marker y {y} outside height");
-            assert!(vertex.color[0] > 0.6, "marker should stay red-dominant");
-            assert!(vertex.color[1] < 0.1, "marker should stay low-green");
+            let position = vertex.position;
+            for axis in 0..3 {
+                assert!(
+                    position[axis] >= min[axis] - 1e-4 && position[axis] <= max[axis] + 1e-4,
+                    "marker vertex {position:?} outside fixture marker bounds"
+                );
+            }
+            // Marker colors are the scene color and its shading multiples.
+            let shares_hue = (0..3).all(|channel| {
+                let ratio = if marker_color_channel_is_zero(fixture.marker.color, channel) {
+                    0.0
+                } else {
+                    vertex.color[channel] / fixture.marker.color[channel]
+                };
+                (0.0..=1.0 + 1e-4).contains(&ratio)
+            });
+            assert!(
+                shares_hue,
+                "marker vertex color {:?} not derived from data",
+                vertex.color
+            );
+            assert_ne!(
+                vertex.color, default.marker.color,
+                "marker still painted with the old hardcoded color"
+            );
+        }
+        assert!(
+            marker.iter().any(|v| v.color == fixture.marker.color),
+            "marker top faces use the scene color"
+        );
+
+        // And nothing of the old marker position survives: the moved marker does
+        // not overlap the default marker's box at all.
+        let (dmin, dmax) = (default.marker.min(), default.marker.max());
+        for vertex in marker {
+            let inside_default = (0..3).all(|axis| {
+                vertex.position[axis] >= dmin[axis] - 1e-4
+                    && vertex.position[axis] <= dmax[axis] + 1e-4
+            });
+            assert!(
+                !inside_default,
+                "marker vertex {:?} is still at the default marker location",
+                vertex.position
+            );
         }
     }
 
-    #[test]
-    fn marker_is_disjoint_from_chunk_geometry() {
-        let mesh = Mesh::build();
-        assert!(mesh.marker_vertices.start > 0);
-        assert_eq!(mesh.marker_vertices.end, mesh.vertices.len());
-        let tallest = CHUNKS.iter().map(|c| c.top_y).fold(f32::MIN, f32::max);
-        let lowest_marker_y = marker_vertices(&mesh)
-            .iter()
-            .map(|v| v.position[1])
-            .fold(f32::INFINITY, f32::min);
-        assert!(
-            lowest_marker_y >= tallest,
-            "marker must not sink into chunks"
-        );
+    fn marker_color_channel_is_zero(color: [f32; 4], channel: usize) -> bool {
+        color[channel].abs() < 1e-6
     }
 
     #[test]
-    fn scene_bounds_are_stable() {
-        let mesh = Mesh::build();
-        let mut min = [f32::INFINITY; 3];
-        let mut max = [f32::NEG_INFINITY; 3];
-        for vertex in &mesh.vertices {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(vertex.position[axis]);
-                max[axis] = max[axis].max(vertex.position[axis]);
+    fn marker_stands_on_the_slab_beneath_it() {
+        for (name, scene) in scenes() {
+            let mesh = Mesh::from_scene(&scene);
+            let lowest_marker_y = marker_vertices(&mesh)
+                .iter()
+                .map(|vertex| vertex.position[1])
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                close(lowest_marker_y, scene.marker.base_y),
+                "{name}: marker base is {lowest_marker_y}, data says {}",
+                scene.marker.base_y
+            );
+            if let Some(slab) = scene.slab_under(scene.marker.x, scene.marker.z) {
+                assert!(
+                    lowest_marker_y >= slab.top_y - 1e-4,
+                    "{name}: marker sinks into the slab under it"
+                );
             }
         }
-        assert_eq!(min, [0.0, SLAB_BOTTOM_Y, 0.0]);
-        assert_eq!(max[0], CHUNK_SIZE * 2.0);
-        assert_eq!(max[2], CHUNK_SIZE * 2.0);
-        assert_eq!(
-            max[1],
-            marker_foot_y() + MARKER_POLE_HEIGHT + MARKER_CUBE_SIZE
-        );
-    }
-
-    #[test]
-    fn chunk_at_covers_each_footprint_once() {
-        for chunk in &CHUNKS {
-            let [cx, cz] = chunk.center_xz();
-            let hit = chunk_at(cx, cz).expect("center of a slab is inside it");
-            assert_eq!(hit, chunk);
-        }
-        // Points outside the 2x2 grid belong to no slab.
-        assert!(chunk_at(-1.0, 4.0).is_none());
-        assert!(chunk_at(4.0, -1.0).is_none());
-        assert!(chunk_at(CHUNK_SIZE * 2.0, 4.0).is_none());
     }
 }
