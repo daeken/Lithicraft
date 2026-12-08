@@ -33,9 +33,8 @@
 #    = "1.88" in the manifests is the minimum supported floor, not the pinned
 #    CI build.
 #
-# Status: these commands were validated locally on macOS arm64 (Apple M4,
-# rustc 1.99.1, offline cargo cache) before this file was committed. No hosted
-# run has been observed yet; the first GitHub run is the actual proof.
+# Hosted CPU-side checks passed on macOS arm64 in run 47994557289.
+# Metal rendering was validated separately on a local Apple M4.
 
 name: CI
 
