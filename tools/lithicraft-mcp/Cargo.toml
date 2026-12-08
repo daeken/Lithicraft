@@ -1,0 +1,23 @@
+# Opt-in local MCP server. Not a member of the root package and not a root
+# dependency: run it explicitly with `--manifest-path tools/lithicraft-mcp/Cargo.toml`.
+
+[package]
+name = "lithicraft-mcp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Opt-in local stdio MCP server for the synthetic Lithicraft render smoke slice"
+publish = false
+
+# Standalone workspace root so this crate never joins or changes the main build.
+[workspace]
+
+[dependencies]
+anyhow = "=1.0.104"
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+glam = "=0.30.10"
+png = "=0.18.1"
+pollster = "=0.4.0"
+serde_json = "=1.0.157"
+wgpu = { version = "=30.0.2", default-features = false, features = ["metal", "std", "wgsl"] }
