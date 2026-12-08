@@ -17,6 +17,11 @@
 //! fit, and (on Unix) a symlinked texture. Each must fail with an error that
 //! names the cause.
 //!
+//! Three more negatives bound what one pack may make this module hold: a canvas
+//! over the total pixel budget, a screen naming more distinct textures than the
+//! budget allows, and a pack whose decoded textures add up past the cumulative
+//! byte budget. Each is checked before the allocation it guards.
+//!
 //! What this proves is this repository's own contract for one static screen.
 //! No stock Bedrock client, asset, protocol or server is involved, and nothing
 //! here says what Minecraft accepts.
@@ -24,7 +29,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lithicraft::pack_ui::{PackUi, PackUiError};
+use lithicraft::pack_ui::{MAX_CANVAS_SIDE, PackUi, PackUiError};
 use lithicraft::ui::Rect;
 use lithicraft::ui::paint::{Image, Rgb};
 
@@ -144,16 +149,50 @@ fn assert_confined(changed: &[(u32, u32)], rect: Rect, what: &str) {
 }
 
 fn write_solid_png(path: &Path, colour: [u8; 4]) {
-    let pixels: Vec<u8> = std::iter::repeat_n(colour, 16 * 16).flatten().collect();
+    write_solid_png_sized(path, 16, colour);
+}
+
+/// A solid `side` x `side` RGBA PNG; the size-based negatives need big ones.
+fn write_solid_png_sized(path: &Path, side: u32, colour: [u8; 4]) {
+    let pixels: Vec<u8> = std::iter::repeat_n(colour, (side as usize) * (side as usize))
+        .flatten()
+        .collect();
     let mut bytes = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut bytes, 16, 16);
+        let mut encoder = png::Encoder::new(&mut bytes, side, side);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().expect("png header");
         writer.write_image_data(&pixels).expect("png data");
     }
     fs::write(path, bytes).expect("write png");
+}
+
+/// Replace the fixture screen with a `main` panel holding one image per path.
+fn write_screen_with_images(pack: &Path, paths: &[String]) {
+    let mut controls: Vec<String> = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            format!(
+                "{{ \"image{index}\": {{ \"type\": \"image\", \"size\": [4, 4], \"texture\": {path:?} }} }}"
+            )
+        })
+        .collect();
+    // `controls` holds at most 16 entries, so anything past the sixteenth is
+    // nested one level deeper and the nested panel takes the sixteenth slot.
+    if controls.len() > 15 {
+        let nested = controls.split_off(15).join(", ");
+        assert!(controls.len() < 16, "the nesting helper has one spare slot");
+        controls.push(format!(
+            "{{ \"nested\": {{ \"type\": \"panel\", \"size\": [8, 8], \"controls\": [{nested}] }} }}"
+        ));
+    }
+    let screen = format!(
+        "{{ \"namespace\": \"lithicraft\", \"main\": {{ \"type\": \"panel\", \"size\": [\"100%\", \"100%\"], \"controls\": [{}] }} }}",
+        controls.join(", ")
+    );
+    fs::write(pack.join("ui/lithicraft_screen.json"), screen).expect("write the screen");
 }
 
 fn rewrite_manifest(pack: &Path, format_version: u32) {
@@ -360,6 +399,70 @@ fn the_screen_file_is_whatever_the_defs_list() {
 
 fn render(pack: &Path) -> Image {
     render_pack(pack).expect("the edited pack renders")
+}
+
+#[test]
+fn a_canvas_over_the_pixel_budget_is_rejected_before_allocating() {
+    let ui = PackUi::open_dir(fixture_pack()).expect("the fixture pack opens");
+
+    // The golden size is unchanged and still renders.
+    let golden = ui.render(WIDTH, HEIGHT).expect("the golden frame renders");
+    assert_eq!((golden.width, golden.height), (WIDTH, HEIGHT));
+
+    // 4096x4096 is 16,777,216 pixels, twice the budget; 16384x540 is 8.8M, just
+    // over it; 16384x16384 is the worst case the per-side bound alone allowed.
+    for (width, height) in [
+        (4096, 4096),
+        (MAX_CANVAS_SIDE, HEIGHT),
+        (MAX_CANVAS_SIDE, MAX_CANVAS_SIDE),
+    ] {
+        let error = ui
+            .render(width, height)
+            .expect_err("the canvas is rejected");
+        assert!(
+            matches!(error, PackUiError::CanvasTooLarge { .. }),
+            "{width}x{height}: {error}"
+        );
+    }
+}
+
+#[test]
+fn more_textures_than_the_budget_allows_is_rejected_before_reading_any() {
+    let (_dir, pack) = copied_fixture("too-many-textures");
+    // Seventeen distinct references, none of which exists on disk: the count is
+    // rejected before the first file is read, so the error must be about the
+    // count and not about a missing texture.
+    let paths: Vec<String> = (0..17)
+        .map(|index| format!("textures/ui/absent_{index}"))
+        .collect();
+    write_screen_with_images(&pack, &paths);
+
+    let error = render_pack(&pack).expect_err("17 textures are rejected");
+    assert!(error.to_string().contains("texture count"), "{error}");
+    assert!(error.to_string().contains("16"), "{error}");
+}
+
+#[test]
+fn decoded_texture_bytes_over_the_budget_are_rejected() {
+    let (_dir, pack) = copied_fixture("heavy-textures");
+    // Three 2048x2048 images are 16 MiB of RGBA each. Every one of them passes
+    // the per-image limit, but the third takes the pack past the 32 MiB total.
+    let mut paths = Vec::new();
+    for index in 0..3 {
+        write_solid_png_sized(
+            &pack.join(format!("textures/ui/heavy_{index}.png")),
+            2048,
+            [10, 20, 30, 255],
+        );
+        paths.push(format!("textures/ui/heavy_{index}"));
+    }
+    write_screen_with_images(&pack, &paths);
+
+    let error = render_pack(&pack).expect_err("48 MiB of textures is rejected");
+    assert!(
+        error.to_string().contains("decoded UI texture bytes"),
+        "{error}"
+    );
 }
 
 #[test]

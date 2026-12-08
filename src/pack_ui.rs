@@ -77,6 +77,42 @@
 //! level 1), control names of at most [`MAX_NAME_BYTES`] printable non-space
 //! ASCII bytes, and label text of at most [`MAX_TEXT_BYTES`] UTF-8 bytes.
 //!
+//! # Memory bounds
+//!
+//! Every limit below is a bound of this slice, not of Bedrock. The counts and
+//! the canvas size are checked before the allocation they guard; the
+//! decoded-byte total is checked after each decode, which is what keeps the peak
+//! bounded:
+//!
+//! ```text
+//! one encoded PNG          4 MiB      (pack_texture)
+//! one PNG side             2048 px    (pack_texture)
+//! one decoded PNG          16 MiB     (pack_texture)
+//! distinct UI textures     16          MAX_TEXTURES
+//! all decoded UI textures  32 MiB      MAX_DECODED_TEXTURE_BYTES_TOTAL
+//! canvas                   32 MiB RGBA8, 8,388,608 px  MAX_CANVAS_PIXELS
+//! ```
+//!
+//! A screen may name at most [`MAX_TEXTURES`] distinct `textures/ui/` images,
+//! checked before any of them is read, and the running total of their decoded
+//! RGBA bytes may not pass [`MAX_DECODED_TEXTURE_BYTES_TOTAL`], checked after
+//! each decode, so what a pack can make this module hold is bounded rather than
+//! a multiple of the per-PNG maximum. Both rejections are
+//! [`PackUiError::TooLarge`]: the count one happens before any file is read, and
+//! the byte one drops whatever had already been decoded.
+//!
+//! The canvas is checked from `width` and `height` alone, before
+//! [`Image::new`] runs, so a rejected canvas allocates nothing: at most
+//! [`MAX_CANVAS_SIDE`] pixels per side *and* at most [`MAX_CANVAS_PIXELS`] in
+//! total ([`PackUiError::CanvasTooLarge`]). The preview's 960x540 is 518,400
+//! pixels, 2 MiB of RGBA8.
+//!
+//! Peak transient allocation while opening a pack is therefore the cumulative
+//! texture limit plus at most one per-image maximum (32 MiB + 16 MiB = 48 MiB),
+//! plus the encoded bytes of the file being decoded; painting a canvas adds the
+//! canvas itself. There is no decoder scratch space beyond that, and nothing is
+//! ever held for a canvas that was rejected.
+//!
 //! # Geometry
 //!
 //! For an element placed inside a parent rectangle:
@@ -212,6 +248,20 @@ pub const MAX_TEXT_BYTES: usize = 256;
 
 /// Largest accepted canvas side, in pixels. A bound of this slice.
 pub const MAX_CANVAS_SIDE: u32 = 16384;
+
+/// Largest accepted canvas, in pixels: 32 MiB of RGBA8, or 4096x2048.
+///
+/// Both sides are still bounded by [`MAX_CANVAS_SIDE`]; this is the separate
+/// total, checked before the image is allocated. A bound of this slice.
+pub const MAX_CANVAS_PIXELS: u32 = 8 * 1024 * 1024;
+
+/// Largest accepted number of distinct `textures/ui/` images one screen may
+/// reference. A bound of this slice.
+pub const MAX_TEXTURES: usize = 16;
+
+/// Largest accepted total of `textures/ui/` RGBA8 bytes one screen may hold,
+/// across all of its images: 32 MiB, or two maximum-size PNGs.
+pub const MAX_DECODED_TEXTURE_BYTES_TOTAL: usize = 32 * 1024 * 1024;
 
 /// One of the nine anchor points this slice accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,7 +507,8 @@ impl PackUi {
     /// Loads, in order: the manifest ([`crate::resource_pack`]),
     /// `ui/_ui_defs.json`, the one screen file it lists, `texts/en_US.lang`, and
     /// every `textures/ui/` PNG the screen references. Every file must be a
-    /// regular non-symlink file inside the pack, and every read is bounded.
+    /// regular non-symlink file inside the pack, every read is bounded, and the
+    /// textures are capped as a group (see the module's memory bounds).
     pub fn open_dir(root: impl AsRef<Path>) -> Result<Self, PackUiError> {
         let root = root.as_ref().to_path_buf();
         let pack = ResourcePack::open_dir(&root)?;
@@ -484,7 +535,16 @@ impl PackUi {
 
         let strings = LanguageFile::open_pack_dir(&root, &Locale::en_us())?;
 
+        // Bound the total before reading anything: one screen may not name a
+        // thousand textures just to have each one rejected on its own.
+        if screen.textures.len() > MAX_TEXTURES {
+            return Err(PackUiError::TooLarge {
+                context: "the screen's UI texture count".to_owned(),
+                limit: MAX_TEXTURES,
+            });
+        }
         let mut textures = BTreeMap::new();
+        let mut decoded_bytes = 0usize;
         for path in &screen.textures {
             let bytes = pack_texture::read_contained_file(
                 &canonical,
@@ -492,7 +552,17 @@ impl PackUi {
                 MAX_ENCODED_TEXTURE_BYTES,
                 "ui texture",
             )?;
-            textures.insert(path.clone(), pack_texture::decode_png(&bytes)?);
+            let texture = pack_texture::decode_png(&bytes)?;
+            // Checked after each decode, so the peak is this limit plus at most
+            // one per-image maximum, and a rejected pack drops what it decoded.
+            decoded_bytes = decoded_bytes.saturating_add(texture.rgba().len());
+            if decoded_bytes > MAX_DECODED_TEXTURE_BYTES_TOTAL {
+                return Err(PackUiError::TooLarge {
+                    context: "the pack's decoded UI texture bytes".to_owned(),
+                    limit: MAX_DECODED_TEXTURE_BYTES_TOTAL,
+                });
+            }
+            textures.insert(path.clone(), texture);
         }
 
         Ok(Self {
@@ -627,6 +697,13 @@ pub enum PackUiError {
     NotAKey { element: String, text: String },
     /// A label's localization key is not defined in `en_US.lang`.
     MissingString { element: String, key: String },
+    /// A canvas asked for more pixels than this slice allows.
+    CanvasTooLarge {
+        width: u32,
+        height: u32,
+        pixels: u64,
+        limit: u64,
+    },
     /// A label's text is wider or taller than its own rectangle.
     TextOverflow {
         element: String,
@@ -660,6 +737,16 @@ impl fmt::Display for PackUiError {
             Self::MissingString { element, key } => write!(
                 f,
                 "{element}: `texts/en_US.lang` has no entry named {key:?}"
+            ),
+            Self::CanvasTooLarge {
+                width,
+                height,
+                pixels,
+                limit,
+            } => write!(
+                f,
+                "canvas {width}x{height} is {pixels} pixels; the limit is {limit} ({} MiB of RGBA8)",
+                limit.saturating_mul(4) / (1024 * 1024)
             ),
             Self::TextOverflow {
                 element,
@@ -723,6 +810,15 @@ fn validate_canvas(width: u32, height: u32) -> Result<(), PackUiError> {
         return Err(schema(format!(
             "canvas {width}x{height} is outside 1..={MAX_CANVAS_SIDE} pixels per side"
         )));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > u64::from(MAX_CANVAS_PIXELS) {
+        return Err(PackUiError::CanvasTooLarge {
+            width,
+            height,
+            pixels,
+            limit: u64::from(MAX_CANVAS_PIXELS),
+        });
     }
     Ok(())
 }
@@ -2101,6 +2197,27 @@ mod tests {
             let error = lay_out(r#"{ "type": "panel" }"#, "", width, height)
                 .expect_err("the canvas is rejected");
             assert!(matches!(error, PackUiError::Schema(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_canvas_over_the_pixel_budget_is_rejected_before_allocation() {
+        // The preview size and a long thin canvas are both fine.
+        validate_canvas(960, 540).expect("the preview canvas is accepted");
+        validate_canvas(MAX_CANVAS_SIDE, 1).expect("a one-pixel-tall canvas is accepted");
+        let rows = MAX_CANVAS_PIXELS / 4096;
+        validate_canvas(4096, rows).expect("exactly at the pixel budget is accepted");
+        for (width, height) in [
+            (4096, rows + 1),
+            (4096, 4096),
+            (MAX_CANVAS_SIDE, MAX_CANVAS_SIDE),
+        ] {
+            let error = validate_canvas(width, height).expect_err("the canvas is too large");
+            assert!(
+                matches!(error, PackUiError::CanvasTooLarge { .. }),
+                "{width}x{height}: {error}"
+            );
+            assert!(error.to_string().contains("the limit is"), "{error}");
         }
     }
 
