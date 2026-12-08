@@ -30,12 +30,86 @@ pub struct Vertex {
     pub color: [f32; 4],
 }
 
+/// One of the six axis-aligned directions a cube face can point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceDir {
+    NegX,
+    NegY,
+    NegZ,
+    PosX,
+    PosY,
+    PosZ,
+}
+
+impl FaceDir {
+    /// Every direction, in a fixed order so callers emit geometry predictably.
+    pub const ALL: [Self; 6] = [
+        Self::NegX,
+        Self::NegY,
+        Self::NegZ,
+        Self::PosX,
+        Self::PosY,
+        Self::PosZ,
+    ];
+
+    /// Integer step from a cell to the neighbour this face points at.
+    pub fn step(self) -> [i32; 3] {
+        match self {
+            Self::NegX => [-1, 0, 0],
+            Self::PosX => [1, 0, 0],
+            Self::NegY => [0, -1, 0],
+            Self::PosY => [0, 1, 0],
+            Self::NegZ => [0, 0, -1],
+            Self::PosZ => [0, 0, 1],
+        }
+    }
+
+    /// Unit outward normal of a face in this direction.
+    ///
+    /// The mesher derives normals from the quad edges; this is for tests and
+    /// callers that need the direction as a vector.
+    #[cfg(test)]
+    pub fn normal(self) -> [f32; 3] {
+        let [x, y, z] = self.step();
+        [x as f32, y as f32, z as f32]
+    }
+
+    /// Origin corner and two edge vectors of the unit face of `cell` in this
+    /// direction, chosen so `u x v` is the outward normal and the triangles
+    /// wind counter-clockwise seen from outside.
+    fn quad(self, cell: [i32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let [x, y, z] = [cell[0] as f32, cell[1] as f32, cell[2] as f32];
+        match self {
+            Self::PosY => ([x, y + 1.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            Self::NegY => ([x, y, z], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            Self::NegZ => ([x, y, z], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            Self::PosZ => ([x, y, z + 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Self::NegX => ([x, y, z], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            Self::PosX => ([x + 1.0, y, z], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        }
+    }
+}
+
+/// One exposed unit face of a voxel, ready to become two triangles.
+///
+/// The caller decides which faces are exposed; this type only carries the cell,
+/// the direction and the final shaded color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoxelFace {
+    /// Integer cell the face belongs to; the face lies on that cell's boundary.
+    pub cell: [i32; 3],
+    pub dir: FaceDir,
+    /// Linear RGBA color with any shading already applied.
+    pub color: [f32; 4],
+}
+
 /// An indexed triangle mesh ready to upload.
 #[derive(Clone, Debug)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
-    /// Vertex range occupied by the marker geometry.
+    /// Vertex range occupied by the marker geometry. Empty for meshes built
+    /// from voxel faces, which carry no marker range.
     pub marker_vertices: Range<usize>,
 }
 
@@ -53,6 +127,24 @@ impl Mesh {
             vertices: builder.vertices,
             indices: builder.indices,
             marker_vertices: marker_start..marker_end,
+        }
+    }
+
+    /// Triangulates exposed voxel faces: one quad, two triangles, per face.
+    ///
+    /// This is the voxel-face counterpart of [`Mesh::from_scene`]. It makes no
+    /// decision about which faces are visible and has no marker range; the
+    /// caller supplies exactly the faces to draw.
+    pub fn from_voxel_faces(faces: &[VoxelFace]) -> Self {
+        let mut builder = MeshBuilder::default();
+        for face in faces {
+            let (origin, u, v) = face.dir.quad(face.cell);
+            builder.push_quad(origin, u, v, face.color);
+        }
+        Self {
+            vertices: builder.vertices,
+            indices: builder.indices,
+            marker_vertices: 0..0,
         }
     }
 
@@ -449,5 +541,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn voxel_face_mesh_is_one_quad_per_face_with_outward_winding() {
+        let cell = [3, 4, 5];
+        let color = [0.2, 0.4, 0.6, 1.0];
+        let faces: Vec<VoxelFace> = FaceDir::ALL
+            .iter()
+            .map(|&dir| VoxelFace { cell, dir, color })
+            .collect();
+
+        let mesh = Mesh::from_voxel_faces(&faces);
+        assert_eq!(mesh.vertices.len(), 6 * 4, "one quad per face");
+        assert_eq!(mesh.triangle_count(), 6 * 2);
+        assert_eq!(
+            mesh.marker_vertices,
+            0..0,
+            "voxel meshes carry no marker range"
+        );
+        for &index in &mesh.indices {
+            assert!((index as usize) < mesh.vertices.len());
+        }
+
+        // The lone cube's mesh covers exactly its unit cell.
+        let (min, max) = mesh.bounds().expect("non-empty mesh");
+        assert_eq!(min, [3.0, 4.0, 5.0]);
+        assert_eq!(max, [4.0, 5.0, 6.0]);
+
+        // Every vertex uses its face's normal and the face's color, and every
+        // quad sits on the boundary its direction names.
+        let cube_center = [3.5, 4.5, 5.5];
+        for (quad, dir) in mesh.vertices.as_chunks::<4>().0.iter().zip(FaceDir::ALL) {
+            let mut face_center = [0.0f32; 3];
+            for vertex in quad {
+                assert_eq!(vertex.normal, dir.normal(), "{dir:?}: vertex normal");
+                assert_eq!(vertex.color, color, "{dir:?}: vertex color");
+                for (slot, &coordinate) in face_center.iter_mut().zip(&vertex.position) {
+                    *slot += coordinate / 4.0;
+                }
+            }
+            // The face center is half a cell away from the cube center along
+            // its own direction, and coplanar in the other two axes.
+            let offset = sub(face_center, cube_center);
+            assert!(
+                dot(offset, dir.normal()) > 0.49,
+                "{dir:?}: face does not point away from the cell"
+            );
+            for (axis, normal) in dir.normal().iter().enumerate() {
+                if *normal == 0.0 {
+                    assert!(offset[axis].abs() < 1e-5, "{dir:?}: face is slanted");
+                }
+            }
+        }
+
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [
+                mesh.vertices[triangle[0] as usize],
+                mesh.vertices[triangle[1] as usize],
+                mesh.vertices[triangle[2] as usize],
+            ];
+            let geometric = normalize(cross(
+                sub(b.position, a.position),
+                sub(c.position, a.position),
+            ));
+            let agreement = dot(geometric, a.normal);
+            assert!(
+                agreement > 0.99,
+                "winding disagrees with the face normal for {triangle:?} (dot {agreement})"
+            );
+        }
+    }
+
+    #[test]
+    fn voxel_faces_keep_the_order_and_colors_they_are_given() {
+        let faces = [
+            VoxelFace {
+                cell: [0, 0, 0],
+                dir: FaceDir::PosY,
+                color: [1.0, 0.0, 0.0, 1.0],
+            },
+            VoxelFace {
+                cell: [2, 1, 3],
+                dir: FaceDir::NegX,
+                color: [0.0, 0.0, 1.0, 1.0],
+            },
+        ];
+        let mesh = Mesh::from_voxel_faces(&faces);
+        assert_eq!(mesh.vertices.len(), 8);
+        assert_eq!(mesh.vertices[0].color, faces[0].color);
+        assert_eq!(mesh.vertices[4].color, faces[1].color);
+        assert_eq!(mesh.vertices[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(mesh.vertices[4].normal, [-1.0, 0.0, 0.0]);
+        assert_eq!(mesh.indices[..6], [0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh.indices[6..], [4, 5, 6, 4, 6, 7]);
+
+        let empty = Mesh::from_voxel_faces(&[]);
+        assert!(empty.vertices.is_empty());
+        assert!(empty.indices.is_empty());
+        assert_eq!(empty.bounds(), None);
     }
 }

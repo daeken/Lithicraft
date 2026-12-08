@@ -6,6 +6,11 @@
 //! [`scene::Scene`] data, so `--scene marker-moved` draws a different picture
 //! through exactly the same code path and the same self-check.
 //!
+//! `--voxel-fixture` is a separate, opt-in path: it decodes two owned voxel
+//! fixture files, meshes their exposed faces and checks that the one block that
+//! differs between them changes exactly its own pixels. It never falls back to
+//! the synthetic scene above.
+//!
 //! Nothing here talks to a Minecraft server: this slice exists to prove the
 //! render stack works on macOS arm64 before any protocol work depends on it.
 
@@ -13,9 +18,10 @@ mod mesh;
 mod pixels;
 mod render;
 mod scene;
+mod voxel_fixture;
 mod window;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -24,12 +30,17 @@ use crate::scene::Scene;
 /// Default offscreen size; a width divisible by 64 keeps readback rows aligned.
 const DEFAULT_SIZE: (u32, u32) = (960, 540);
 const DEFAULT_OUT: &str = "target/lithicraft-smoke.png";
+/// Base output path for the opt-in voxel fixture run.
+const DEFAULT_FIXTURE_OUT: &str = "target/lithicraft-voxel-fixture.png";
 /// An offline render must show at least this many marker pixels to pass.
 const MIN_MARKER_PIXELS: usize = 400;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = Args::parse()?;
+    if args.voxel_fixture {
+        return run_voxel_fixture(&args);
+    }
 
     let scene = args.scene.build();
     let mesh = mesh::Mesh::from_scene(&scene);
@@ -126,6 +137,57 @@ fn run_offscreen(args: &Args, scene: &Scene, mesh: &mesh::Mesh) -> Result<()> {
     Ok(())
 }
 
+/// Runs the opt-in voxel fixture pair instead of the synthetic scene.
+///
+/// This mode exists on its own: it builds no [`Scene`] and has no fallback, so a
+/// failure to decode or render the fixture cannot quietly turn into the smoke
+/// image.
+fn run_voxel_fixture(args: &Args) -> Result<()> {
+    if matches!(args.mode, Mode::Window { .. }) {
+        bail!(
+            "--voxel-fixture is an offline check; it cannot be combined with --window or --frames"
+        );
+    }
+    if args.scene_given {
+        bail!("--voxel-fixture renders the fixture pair, so it cannot be combined with --scene");
+    }
+    let base = if args.out_given {
+        args.out.as_path()
+    } else {
+        Path::new(DEFAULT_FIXTURE_OUT)
+    };
+    let (marker_out, plain_out, diff_out) = fixture_paths(base)?;
+    voxel_fixture::run(&voxel_fixture::RunOptions {
+        size: args.size,
+        marker_out,
+        plain_out,
+        diff_out,
+    })?;
+    Ok(())
+}
+
+/// The three output paths for one fixture run.
+///
+/// `base` names the frame that has the marker block; the frame without it and
+/// the difference mask sit beside it with `-plain` and `-diff` suffixes.
+fn fixture_paths(base: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let stem = base
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .context("the fixture output path needs a file name")?;
+    let extension = base
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("png");
+    ensure!(
+        !extension.is_empty(),
+        "the fixture output path needs an extension after the dot"
+    );
+    let directory = base.parent().unwrap_or_else(|| Path::new(""));
+    let sibling = |suffix: &str| directory.join(format!("{stem}{suffix}.{extension}"));
+    Ok((sibling(""), sibling("-plain"), sibling("-diff")))
+}
+
 fn aspect(width: u32, height: u32) -> f32 {
     width as f32 / height.max(1) as f32
 }
@@ -170,8 +232,11 @@ impl SceneChoice {
 struct Args {
     mode: Mode,
     scene: SceneChoice,
+    scene_given: bool,
+    voxel_fixture: bool,
     size: (u32, u32),
     out: PathBuf,
+    out_given: bool,
 }
 
 impl Args {
@@ -179,8 +244,11 @@ impl Args {
         let mut args = Self {
             mode: Mode::Offscreen,
             scene: SceneChoice::Default,
+            scene_given: false,
+            voxel_fixture: false,
             size: DEFAULT_SIZE,
             out: PathBuf::from(DEFAULT_OUT),
+            out_given: false,
         };
         let mut argv = std::env::args().skip(1);
         while let Some(arg) = argv.next() {
@@ -196,9 +264,12 @@ impl Args {
                 "--scene" => {
                     let value = argv.next().context("--scene needs a name")?;
                     args.scene = SceneChoice::parse(&value)?;
+                    args.scene_given = true;
                 }
+                "--voxel-fixture" => args.voxel_fixture = true,
                 "--out" | "-o" => {
                     args.out = PathBuf::from(argv.next().context("--out needs a path")?);
+                    args.out_given = true;
                 }
                 "--size" => {
                     let value = argv.next().context("--size needs WxH")?;
@@ -235,6 +306,10 @@ fn print_usage() {
            --out <path>     PNG output path (default {DEFAULT_OUT})\n\
            --size <WxH>     Render size (default {}x{})\n\
            --scene <name>   `default` or `marker-moved` (default `default`)\n\
+           --voxel-fixture  Offline only: render the owned voxel fixture pair and\n\
+                            check that its single marker block changes exactly\n\
+                            its own pixels (writes the marker, plain and diff\n\
+                            PNGs; --out names the marker frame)\n\
            --window         Render into a window instead of a PNG\n\
            --frames <n>     With --window, exit after n frames (0 = until closed)\n\
            -h, --help       Show this help\n",
@@ -259,6 +334,27 @@ mod tests {
         assert!(parse_size("320").is_err());
         assert!(parse_size("320x0").is_err());
         assert!(parse_size("axb").is_err());
+    }
+
+    #[test]
+    fn fixture_paths_sit_next_to_the_named_frame() {
+        let (marker, plain, diff) =
+            fixture_paths(Path::new("target/lithicraft-voxel-fixture.png")).unwrap();
+        assert_eq!(marker, PathBuf::from("target/lithicraft-voxel-fixture.png"));
+        assert_eq!(
+            plain,
+            PathBuf::from("target/lithicraft-voxel-fixture-plain.png")
+        );
+        assert_eq!(
+            diff,
+            PathBuf::from("target/lithicraft-voxel-fixture-diff.png")
+        );
+
+        let (marker, plain, _) = fixture_paths(Path::new("out")).unwrap();
+        assert_eq!(marker, PathBuf::from("out.png"));
+        assert_eq!(plain, PathBuf::from("out-plain.png"));
+
+        assert!(fixture_paths(Path::new("..")).is_err());
     }
 
     #[test]
