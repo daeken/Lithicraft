@@ -68,12 +68,27 @@
 #    dependency. None of this gates anything, and the DLL inventory is never
 #    used to decide whether the run was software - only the selected adapter
 #    line is.
-#  * The smoke step also sets `RUST_LOG=wgpu_hal=debug` (verbosity, not a build
+#  * The smoke step also sets a narrow `RUST_LOG` (verbosity, not a build
 #    override: `main.rs` initialises env_logger from it, it changes no build
-#    input and it requests no D3D12 debug layer). The lines it produces are
-#    recorded, never gated: `Using FXC for shader compilation` / `Using dynamic
-#    DXC ...` / `No D3D12 Agility SDK configuration provided` give context for
-#    adapter or shader failures but cannot prove why an adapter was absent.
+#    input and it requests no D3D12 debug layer):
+#    `warn,wgpu_hal::dx12::instance=debug,wgpu_hal::dx12::device_creation=debug`
+#      - The leading `warn,` is the global fallback `main.rs`'s
+#        `default_filter_or("warn")` asks for. A bare `wgpu_hal=debug` sets no
+#        fallback, and env_filter then disables every unmatched target
+#        (`enabled` ends in `unwrap_or(LevelFilter::Off)`), which silences
+#        wgpu-core's own warnings - exactly the ones a red run wants. Run
+#        48003517872 measured it: 285 stderr lines, zero `wgpu_core` lines.
+#      - The two named targets carry every line this lane records:
+#        `dx12/instance.rs` logs the resolved compiler (`Using FXC for shader
+#        compilation` / `Using dynamic DXC ...`) and `dx12/device_creation.rs`
+#        logs the Agility SDK decision (`No D3D12 Agility SDK configuration
+#        provided`). They give context for adapter or shader failures but
+#        cannot prove why an adapter was absent.
+#      - `wgpu_hal::dx12::device` is deliberately not enabled: that is the
+#        per-shader HLSL dump (`dx12/device.rs:387`), which run 48003517872
+#        recorded as 283 of its 285 stderr lines. A compiler failure still
+#        reaches the log, because FXC's message comes back as a pipeline error
+#        the binary prints to stderr, which this step echoes in full.
 #  * Locked, bounded, read-only. `--locked` on both cargo commands (one build,
 #    one test run of committed code); `permissions: contents: read`; SHA-pinned
 #    `actions/checkout` and a pinned rustup toolchain (the fixed release 1.99.1,
@@ -88,12 +103,16 @@
 #    `linux-vulkan-smoke.yml` keeps its own software-Vulkan evidence. This file
 #    adds exactly one opt-in Windows software-D3D12 data point.
 #
-# Hosted result so far: dispatched on `main` as run 48002232179 (2026-12-08,
-# `windows-2025`, ImageOS `win25-vs2026` / ImageVersion `20261129.326.1`), green
-# - adapter line `adapter: Microsoft Basic Render Driver (Dx12, Cpu)`, marker
-# 8906 px, PNG 8337 bytes. It is still opt-in (`workflow_dispatch` only) and
-# still makes no hardware, presentation, stock Bedrock, network, identity or
-# interoperability claim.
+# Hosted result so far: dispatched on `main` as runs 48002232179 and 48003517872
+# (2026-12-08, `windows-2025`, ImageOS `win25-vs2026` / ImageVersion
+# `20261129.326.1`), both green. The rendered binary's own line was `adapter:
+# Microsoft Basic Render Driver (Dx12, Cpu)`, marker 8906 px, PNG 8337 bytes.
+# Kept separate: the marker-moves oracle's own test process passed (1 passed,
+# no skip) on the `Dx12` backend. That test never asserts the device type, so it
+# is marker movement in a second process, not a second adapter identification;
+# the two must not be merged into one cross-process adapter claim. Still opt-in
+# (`workflow_dispatch` only) and still no hardware, presentation, stock Bedrock,
+# network, identity or interoperability claim.
 
 name: Windows D3D12 (WARP) smoke
 
@@ -115,7 +134,10 @@ jobs:
   warp:
     name: offscreen smoke on the Windows software rasterizer (D3D12 WARP)
     runs-on: windows-2025
-    timeout-minutes: 40
+    # Steps are bounded 20 (build) + 12 (marker oracle) + 8 (render) = 40; the
+    # job sits above that so a worst case is reported by the step that overran
+    # rather than being killed by the job timeout first.
+    timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -282,10 +304,13 @@ jobs:
         timeout-minutes: 8
         # RUST_LOG is verbosity, not a build override: `main.rs` initialises
         # env_logger from it, so it changes no build input and requests no D3D12
-        # debug layer. It is what makes the wgpu-hal shader-compiler choice
-        # visible when a run goes red (see the diagnostics at the end).
+        # debug layer. `warn,` restores the global fallback `main.rs` asks for;
+        # a directive-only spec leaves every unmatched target disabled,
+        # including wgpu-core's warnings. The two dx12 targets carry the
+        # compiler and Agility SDK lines only - `wgpu_hal::dx12::device` (the
+        # per-shader HLSL dump) stays off so the dump is never produced.
         env:
-          RUST_LOG: wgpu_hal=debug
+          RUST_LOG: warn,wgpu_hal::dx12::instance=debug,wgpu_hal::dx12::device_creation=debug
         run: |
           $ErrorActionPreference = 'Stop'
           # The process is judged by its exit code, its stdout and its PNG - not
@@ -417,9 +442,10 @@ jobs:
           $stderr | ForEach-Object { Write-Host $_ }
           Write-Host "--- client exit code: $exit ---"
 
-          # Recorded, never gated. Under RUST_LOG=wgpu_hal=debug the process logs
-          # which shader compiler wgpu-hal resolved and whether an Agility SDK
-          # configuration was found. This does not identify filtered adapters.
+          # Recorded, never gated. Under the step's narrow RUST_LOG the process
+          # logs which shader compiler wgpu-hal resolved and whether an Agility
+          # SDK configuration was found. This does not identify filtered
+          # adapters; the drop reason itself is not logged at any level.
           $compilerLines = @(@($stdout) + @($stderr) | Where-Object {
             $null -ne $_ -and $_ -match 'for shader compilation|Agility SDK'
           })
@@ -458,7 +484,7 @@ jobs:
             '- native triple: `x86_64-pc-windows-msvc`',
             ("- selected adapter, quoted from the rendered process' own stdout: ``{0}``" -f $adapterLine),
             '- labeled software because that line ends in `(Dx12, Cpu)` - the DXGI software flag on the DX12 backend - not because of any system inventory',
-            ("- wgpu-hal shader compiler: ``{0}`` (recorded under `RUST_LOG=wgpu_hal=debug`, never a gate)" -f $compiler),
+            ("- wgpu-hal shader compiler: ``{0}`` (from the `wgpu_hal::dx12` debug lines, never a gate)" -f $compiler),
             ("- synthetic pixel check: the client's own `smoke OK` after its marker assertion at 960x540, PNG {0} bytes" -f $pngBytes),
             '',
             'Software D3D12 (CPU rasterizer) on a hosted Windows VM: no hardware GPU, no window, surface or presentation, no stock Bedrock assets or pixels, no network, no identity and no interoperability claim.'
@@ -471,8 +497,13 @@ jobs:
         # Parity with linux-vulkan-smoke.yml, which runs this same test: the
         # binary run above proves a marker is on screen, this proves the pixels
         # follow scene data. No source change - `src/render.rs` already has the
-        # test - and the adapter label still comes only from the binary run,
-        # which is the same job, the same machine and the same Gpu::init.
+        # test - and the adapter label still comes only from the binary run:
+        # this test asserts the `Dx12` backend, never the device type, so the
+        # two are separate claims about two processes, not one identification.
+        #
+        # No RUST_LOG here on purpose: the tests never build a logger
+        # (`env_logger` is initialised only in `main.rs`), so it would be inert;
+        # the step's silence is not a gap.
         timeout-minutes: 12
         env:
           LITHICRAFT_REQUIRE_GPU: "1"
