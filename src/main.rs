@@ -19,6 +19,8 @@ mod pixels;
 mod render;
 mod scene;
 mod voxel_fixture;
+#[cfg(test)]
+mod voxel_neighbors;
 mod window;
 
 use std::path::{Path, PathBuf};
