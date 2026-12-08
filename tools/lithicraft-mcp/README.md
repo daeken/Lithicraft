@@ -29,8 +29,12 @@ What it does:
   PNG again as serialized JSON in a text block for older clients, and a
   `structuredContent` object matching the tool's `outputSchema`.
 - Saves the exact PNG bytes into a directory fixed by the operator at startup
-  (`--out-dir`, default `$TMPDIR/lithicraft-mcp`) and reports that path. The
-  caller cannot choose or influence the path.
+  (`--out-dir`, or a fresh `$TMPDIR/lithicraft-mcp-<pid>-<nonce>` directory by
+  default) and reports that path. The caller cannot choose or influence the
+  path. Each file is created with `O_CREAT | O_EXCL`, so an existing file or
+  symlink at the target name is never overwritten or followed: the save fails
+  and `save_error` says why. File names carry a per-launch tag, so two servers
+  pointed at one directory cannot collide.
 
 What it is **not**, and does not claim:
 
@@ -65,7 +69,7 @@ Operator options (fixed at process start; not reachable from MCP):
 
 | Option | Default | Bounds |
 | --- | --- | --- |
-| `--out-dir <path>` | `$TMPDIR/lithicraft-mcp` | any writable directory |
+| `--out-dir <path>` | `$TMPDIR/lithicraft-mcp-<pid>-<nonce>` | any writable directory |
 | `--timeout-seconds <n>` | 30 | 1..=120 |
 | `--max-request-bytes <n>` | 65536 | 1024..=1048576 |
 
@@ -77,7 +81,7 @@ and writes stdout, so no shell or environment is needed):
   "mcpServers": {
     "lithicraft-smoke": {
       "command": "/absolute/path/to/Lithicraft/tools/lithicraft-mcp/target/debug/lithicraft-mcp",
-      "args": ["--out-dir", "/tmp/lithicraft-mcp"]
+      "args": ["--out-dir", "/tmp/lithicraft-mcp-evidence"]
     }
   }
 }
@@ -110,7 +114,7 @@ block):
 | `mesh_vertices`, `mesh_triangles` | Geometry actually drawn |
 | `png_bytes`, `png_base64_bytes` | PNG size on disk and inline |
 | `png_fnv1a64` | FNV-1a 64 change detector (not a cryptographic digest) |
-| `saved_path`, `save_error` | Server-chosen evidence path, or why it was not saved |
+| `saved_path`, `save_error` | Server-chosen evidence path, or why it was not saved (exclusive create refused) |
 | `duration_ms` | Render plus PNG encode time |
 
 Error behaviour:
@@ -121,6 +125,9 @@ Error behaviour:
   deadline: a tool result with `isError: true` and a text explanation.
 - A request line over `--max-request-bytes`: one `-32600` error and the session
   closes, because the next message boundary is no longer trustworthy.
+- The evidence file cannot be written (unwritable directory, or the target name
+  already exists): the render still succeeds, `saved_path` is `null` and
+  `save_error` carries the path and reason. Nothing at that path is modified.
 
 ## Evidence (2026-12-08, macOS 27.0.1 arm64, Apple M4)
 
@@ -130,7 +137,7 @@ cargo clippy --offline --locked --manifest-path tools/lithicraft-mcp/Cargo.toml 
 cargo fmt --manifest-path tools/lithicraft-mcp/Cargo.toml --all -- --check
 ```
 
-Observed: 44 library tests, 3 binary tests and the end-to-end stdio test pass;
+Observed: 51 library tests, 3 binary tests and two end-to-end stdio tests pass;
 clippy and fmt are clean. The library tests include the root render modules'
 own tests, because those modules are compiled here by path.
 
@@ -140,7 +147,10 @@ real handshake, lists tools, and calls `render_scene` for **both** scenes at
 marker count from those pixels with the same signature the renderer uses, and
 requires it to equal `structuredContent.marker_pixels`; it also requires the
 saved file to be byte-identical to the inline image, and rejects a `command`
-argument and an unknown tool name without disturbing the session.
+argument and an unknown tool name without disturbing the session. A second
+end-to-end test starts the server with no `--out-dir`, renders one scene, and
+requires the reported file to sit in a plain (not symlinked) `lithicraft-mcp-<pid>-*`
+directory under the temp directory with mode `0700`.
 
 `--selftest` on this machine:
 
@@ -150,10 +160,14 @@ selftest scene=marker-moved size=960x540 adapter="Apple M4" backend=Metal marker
 SELFTEST PASS
 ```
 
-A manual MCP session (`initialize`, then one `tools/call` per scene) saved
-`render-default-960x540-0001.png` and `render-marker-moved-960x540-0002.png`.
-Their SHA-256 digests are identical to the PNGs the `lithicraft` binary itself
-writes for `--scene default` and `--scene marker-moved`:
+A manual MCP session (`initialize`, then one `tools/call` per scene, `--out-dir
+/tmp/lithicraft-mcp-evidence2`) saved
+`render-21c-18ef2d5a62fa6990-default-960x540-0001.png` and
+`render-21c-18ef2d5a62fa6990-marker-moved-960x540-0002.png`; a second launch
+into the same directory added `render-24a-18ef2d5b09d3b708-…` and left both
+earlier files untouched. Their SHA-256 digests are identical to the PNGs the
+`lithicraft` binary itself writes for `--scene default` and `--scene
+marker-moved`:
 
 ```text
 dfc4d716c0c72b4aebd328596a37cc6dc4fdf0b496c332ca1fc4f62c3ae75af1  default 88202f3556ec7137a8e5eb429cb1086c5b470a51a3b0a08d0ed4bfc74a923e91  marker-moved
@@ -185,6 +199,15 @@ socket dependency, and the root package does not depend on this crate.
   in any schema.
 - **No new hashing/encoding dependencies.** Base64 is ~100 lines with RFC 4648
   vectors; the reported digest is FNV-1a 64 and is labelled as such.
+- **Evidence files are never overwritten.** Every PNG is opened with
+  `create_new` (`O_CREAT | O_EXCL`), so a file or symlink already at that name
+  makes the save fail instead of being truncated or followed. With `--out-dir`
+  the operator's directory is still created on demand and symlinked operator
+  directories still work, because the operator asked for that path; with the
+  default, the directory itself is created atomically (`mkdir`, mode `0700`)
+  directly under the temp directory at startup, so there is no shared
+  intermediate path to plant, and it is re-checked as a real directory before
+  each save.
 
 ## Limits and open questions
 
@@ -193,6 +216,8 @@ socket dependency, and the root package does not depend on this crate.
   elsewhere; that is not claimed.
 - The deadline is wall-clock around the render thread, not a GPU-level timeout.
 - The output directory is not cleaned up; evidence files accumulate by design.
+  A default private directory is therefore one per launch, and old ones are left
+  for the operator to remove.
 - MCP clients differ in how they display multiple text blocks; both the summary
   and the serialized JSON are provided so either style works.
 

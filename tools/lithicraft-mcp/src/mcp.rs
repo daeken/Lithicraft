@@ -8,7 +8,6 @@
 //! image size. No argument selects a command, path, URL or socket.
 
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -16,7 +15,8 @@ use anyhow::Context;
 use serde_json::{Map, Value, json};
 
 use crate::base64;
-use crate::render_slice::{self, RenderOutcome, SceneKind};
+use crate::output::{OutputDir, OutputSink};
+use crate::render_slice::{self, SceneKind};
 
 /// MCP revision this server implements.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -37,9 +37,9 @@ const INSTRUCTIONS: &str = "Local, opt-in MCP over stdio for Lithicraft's \
 /// Nothing here can be set by an MCP caller.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Directory the server may write PNG evidence into. Chosen by the operator;
+    /// Where the server may write PNG evidence. Chosen by the operator;
     /// callers cannot name paths.
-    pub out_dir: PathBuf,
+    pub out_dir: OutputDir,
     /// Wall-clock deadline for one render. On expiry the worker thread is
     /// abandoned and further renders are refused until the server restarts.
     pub call_timeout: Duration,
@@ -50,7 +50,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            out_dir: std::env::temp_dir().join("lithicraft-mcp"),
+            out_dir: OutputDir::Private,
             call_timeout: Duration::from_secs(30),
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
         }
@@ -78,6 +78,10 @@ pub fn serve(
     output: &mut impl Write,
     options: &Options,
 ) -> anyhow::Result<Report> {
+    // Resolve the output location once, before any protocol traffic. A private
+    // directory that cannot be created is a startup failure, not a per-call one.
+    let output_sink = OutputSink::prepare(options.out_dir.clone())
+        .context("preparing the PNG output directory")?;
     let mut session = Session::default();
     let mut report = Report::default();
     loop {
@@ -98,7 +102,7 @@ pub fn serve(
                 if bytes.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                match dispatch(&bytes, &mut session, options) {
+                match dispatch(&bytes, &mut session, options, &output_sink) {
                     Some(response) => {
                         report.requests += 1;
                         write_message(output, &response).context("writing response")?;
@@ -187,7 +191,12 @@ fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
 
 /// Handles one JSON-RPC message. `None` means it was a notification, so nothing
 /// is written back.
-fn dispatch(line: &[u8], session: &mut Session, options: &Options) -> Option<Value> {
+fn dispatch(
+    line: &[u8],
+    session: &mut Session,
+    options: &Options,
+    output_sink: &OutputSink,
+) -> Option<Value> {
     let message: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(error) => {
@@ -242,7 +251,7 @@ fn dispatch(line: &[u8], session: &mut Session, options: &Options) -> Option<Val
         }),
         "ping" => Some(success_response(id, json!({}))),
         "tools/list" => Some(success_response(id, tools())),
-        "tools/call" => Some(match call_tool(session, &params, options) {
+        "tools/call" => Some(match call_tool(session, &params, options, output_sink) {
             Ok(result) => success_response(id, result),
             Err(CallError::Protocol(message)) => error_response(id, -32602, message),
             Err(CallError::Tool(message)) => success_response(id, tool_error(&message)),
@@ -364,7 +373,12 @@ enum CallError {
     Tool(String),
 }
 
-fn call_tool(session: &mut Session, params: &Value, options: &Options) -> Result<Value, CallError> {
+fn call_tool(
+    session: &mut Session,
+    params: &Value,
+    options: &Options,
+    output_sink: &OutputSink,
+) -> Result<Value, CallError> {
     let params = params
         .as_object()
         .ok_or_else(|| CallError::Protocol("tools/call params must be an object".to_owned()))?;
@@ -419,7 +433,7 @@ fn call_tool(session: &mut Session, params: &Value, options: &Options) -> Result
         render_slice::MIN_HEIGHT,
         render_slice::MAX_HEIGHT,
     )?;
-    render_result(session, options, kind, width, height)
+    render_result(session, options, output_sink, kind, width, height)
 }
 
 fn bounded_size(
@@ -454,6 +468,7 @@ fn bounded_size(
 fn render_result(
     session: &mut Session,
     options: &Options,
+    output_sink: &OutputSink,
     kind: SceneKind,
     width: u32,
     height: u32,
@@ -480,7 +495,16 @@ fn render_result(
 
     session.renders += 1;
     let sequence = session.renders;
-    let (saved_path, save_error) = save_png(options, sequence, &outcome);
+    let (saved_path, save_error) = match output_sink.save(
+        outcome.scene.name(),
+        outcome.width,
+        outcome.height,
+        sequence,
+        &outcome.png,
+    ) {
+        Ok(path) => (Some(path.display().to_string()), None),
+        Err(message) => (None, Some(message)),
+    };
     let encoded = base64::encode(&outcome.png);
     if encoded.len() > MAX_RESPONSE_BYTES / 2 {
         return Err(CallError::Tool(format!(
@@ -549,25 +573,6 @@ fn render_result(
     }))
 }
 
-fn save_png(
-    options: &Options,
-    sequence: u64,
-    outcome: &RenderOutcome,
-) -> (Option<String>, Option<String>) {
-    let path = options.out_dir.join(format!(
-        "render-{}-{}x{}-{sequence:04}.png",
-        outcome.scene.name(),
-        outcome.width,
-        outcome.height
-    ));
-    match std::fs::create_dir_all(&options.out_dir)
-        .and_then(|()| std::fs::write(&path, &outcome.png))
-    {
-        Ok(()) => (Some(path.display().to_string()), None),
-        Err(error) => (None, Some(format!("{}: {error}", path.display()))),
-    }
-}
-
 /// FNV-1a 64-bit, reported so runs can be compared without shipping a hash
 /// dependency. It is a change detector, not a cryptographic digest.
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -633,8 +638,9 @@ mod tests {
 
     fn options() -> Options {
         Options {
-            out_dir: std::env::temp_dir()
-                .join(format!("lithicraft-mcp-unit-{}", std::process::id())),
+            out_dir: OutputDir::Exact(
+                std::env::temp_dir().join(format!("lithicraft-mcp-unit-{}", std::process::id())),
+            ),
             ..Options::default()
         }
     }

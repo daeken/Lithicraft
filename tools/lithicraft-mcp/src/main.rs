@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use lithicraft_mcp::mcp;
+use lithicraft_mcp::output::OutputDir;
 use lithicraft_mcp::render_slice::{self, SceneKind};
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
@@ -112,7 +113,7 @@ enum Mode {
 #[derive(Clone, Debug)]
 struct Args {
     mode: Mode,
-    out_dir: PathBuf,
+    out_dir: OutputDir,
     timeout_seconds: u64,
     max_request_bytes: usize,
 }
@@ -120,14 +121,16 @@ struct Args {
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut parsed = Args {
         mode: Mode::Serve,
-        out_dir: std::env::temp_dir().join("lithicraft-mcp"),
+        out_dir: OutputDir::Private,
         timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
         max_request_bytes: mcp::DEFAULT_MAX_REQUEST_BYTES,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--out-dir" => {
-                parsed.out_dir = PathBuf::from(args.next().context("--out-dir needs a path")?);
+                parsed.out_dir = OutputDir::Exact(PathBuf::from(
+                    args.next().context("--out-dir needs a path")?,
+                ));
             }
             "--timeout-seconds" => {
                 let value = args.next().context("--timeout-seconds needs a number")?;
@@ -168,7 +171,7 @@ fn print_usage() {
          Usage: lithicraft-mcp [options]\n\n\
          With no options, serves MCP (newline-delimited JSON-RPC 2.0) on stdio.\n\n\
          Options:\n\
-           --out-dir <path>          Where rendered PNGs are saved (default $TMPDIR/lithicraft-mcp)\n\
+           --out-dir <path>          Where rendered PNGs are saved (default a fresh $TMPDIR/lithicraft-mcp-<pid>-<nonce>)\n\
            --timeout-seconds <n>     Per-render deadline, {MIN_TIMEOUT_SECONDS}..={MAX_TIMEOUT_SECONDS} (default {DEFAULT_TIMEOUT_SECONDS})\n\
            --max-request-bytes <n>   Max request line, {MIN_REQUEST_BYTES}..={MAX_REQUEST_BYTES} (default {})\n\
            --selftest                Render both scenes once and print a report\n\
@@ -192,7 +195,7 @@ mod tests {
         assert_eq!(args.mode, Mode::Serve);
         assert_eq!(args.timeout_seconds, DEFAULT_TIMEOUT_SECONDS);
         assert_eq!(args.max_request_bytes, mcp::DEFAULT_MAX_REQUEST_BYTES);
-        assert!(args.out_dir.ends_with("lithicraft-mcp"));
+        assert_eq!(args.out_dir, OutputDir::Private);
     }
 
     #[test]
@@ -212,6 +215,10 @@ mod tests {
         assert!(parse(&["--max-request-bytes", "12"]).is_err());
         assert!(parse(&["--max-request-bytes", "2048"]).is_ok());
         assert!(parse(&["--out-dir"]).is_err());
+        assert_eq!(
+            parse(&["--out-dir", "/tmp/evidence"]).unwrap().out_dir,
+            OutputDir::Exact(PathBuf::from("/tmp/evidence"))
+        );
         assert!(parse(&["--nope"]).is_err());
     }
 }

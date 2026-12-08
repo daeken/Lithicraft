@@ -29,4 +29,5 @@ pub mod scene;
 
 pub mod base64;
 pub mod mcp;
+pub mod output;
 pub mod render_slice;

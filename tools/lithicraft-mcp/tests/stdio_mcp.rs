@@ -30,10 +30,12 @@ struct McpClient {
 }
 
 impl McpClient {
-    fn spawn(out_dir: PathBuf) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_lithicraft-mcp"))
-            .arg("--out-dir")
-            .arg(&out_dir)
+    fn spawn(out_dir: Option<PathBuf>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lithicraft-mcp"));
+        if let Some(out_dir) = &out_dir {
+            command.arg("--out-dir").arg(out_dir);
+        }
+        let mut child = command
             .arg("--timeout-seconds")
             .arg("60")
             .stdin(Stdio::piped())
@@ -149,7 +151,7 @@ fn out_dir() -> PathBuf {
 #[test]
 fn real_handshake_lists_and_renders_both_synthetic_scenes() {
     let directory = out_dir();
-    let mut client = McpClient::spawn(directory.clone());
+    let mut client = McpClient::spawn(Some(directory.clone()));
 
     // 1. Standard MCP handshake.
     let initialize = client.request(
@@ -321,6 +323,74 @@ fn real_handshake_lists_and_renders_both_synthetic_scenes() {
         stderr.contains("served 7 request"),
         "server summary missing from stderr: {stderr}"
     );
+}
+
+#[test]
+fn default_output_is_a_fresh_owner_only_directory_per_launch() {
+    // No `--out-dir`: the server must create its own directory rather than
+    // trusting a shared, pre-creatable path under the temp directory.
+    let mut client = McpClient::spawn(None);
+    client.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "lithicraft-mcp-test", "version": "0" }
+        }),
+    );
+    client.notify("notifications/initialized");
+    let response = client.request(
+        2,
+        "tools/call",
+        json!({ "name": "render_scene", "arguments": { "scene": "default" } }),
+    );
+    let structured = &response["result"]["structuredContent"];
+    let saved = PathBuf::from(structured["saved_path"].as_str().expect("saved path"));
+    let directory = saved
+        .parent()
+        .expect("saved path has a parent")
+        .to_path_buf();
+
+    let expected_prefix = format!("lithicraft-mcp-{}-", client.child.id());
+    assert!(
+        directory.starts_with(std::env::temp_dir()),
+        "{} is not under the temp directory",
+        directory.display()
+    );
+    let name = directory
+        .file_name()
+        .expect("directory name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        name.starts_with(&expected_prefix),
+        "{name} should start with {expected_prefix}"
+    );
+    let metadata = std::fs::symlink_metadata(&directory).expect("directory metadata");
+    assert!(
+        metadata.file_type().is_dir() && !metadata.file_type().is_symlink(),
+        "{} is not a plain directory",
+        directory.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o700,
+            "default output directory is not owner-only"
+        );
+    }
+    assert!(
+        std::fs::read(&saved)
+            .expect("saved PNG")
+            .starts_with(b"\x89PNG")
+    );
+
+    let status = client.close();
+    assert!(status.success(), "server exited with {status}");
+    std::fs::remove_dir_all(&directory).expect("cleanup");
 }
 
 fn decode_png(bytes: &[u8]) -> OffscreenImage {
