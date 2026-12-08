@@ -88,6 +88,9 @@ jobs:
         # is `#[ignore]`d in the source and stays excluded.
         run: cargo test --locked
 
+      - name: Example tests
+        run: cargo test --locked --examples
+
   tools:
     name: ${{ matrix.crate }} (fmt, clippy, tests)
     runs-on: macos-15
