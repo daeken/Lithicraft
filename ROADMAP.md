@@ -12,7 +12,10 @@
 
 Rendering, UI, input, and local resource-pack support have their own milestones and tests. None depends on NetherNet, Xbox sign-in, or a live world. Start UI behavior with original fixtures, then support standard Bedrock resource packs supplied by the user; don't bundle stock assets. Use local scene data to exercise the same rendering and UI paths that live sessions will use later.
 
+- **World to pixels:** Decode a bounded synthetic palette/index fixture into blocks, mesh exposed faces, and verify that changing a marker block changes the Metal render. This tests the path into the renderer without claiming Bedrock chunk compatibility.
+- **Network settings:** Exercise a bounded client transaction against fixed bytes: one request, one decoded reply, then close without `Login`. Keep the fixture framing separate from unverified stock framing.
+
 ## Agent testing
 
-- **MCP:** Start with an opt-in local MCP for repeatable smoke captures. After live sessions work, expose structured controls for starting and stopping distinct sessions, input, state queries, and per-session screenshots. Keep live and synthetic results clearly labeled.
+- **MCP:** Start with an opt-in local MCP for repeatable smoke captures. Test session lifecycle, input, state queries, and per-session screenshots with two independent synthetic hosts now. Later use the same controls for two live clients. Keep live and synthetic results clearly labeled.
 - **Screenshot review:** Use deterministic assertions where possible, then Jev for fast screenshot triage against an explicit criterion. Send failures, uncertain calls, and regressions to Terra or a human for closer inspection. Visual review complements server-side and protocol evidence; it doesn't replace them.
