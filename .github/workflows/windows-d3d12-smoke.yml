@@ -1,0 +1,367 @@
+# Lithicraft Windows D3D12 smoke: render the synthetic offline marker scene
+# offscreen through the client's own Direct3D 12 backend, on a hosted
+# windows-2025 (Windows Server 2025, x64) runner, and accept the run only if the
+# adapter that process selected is Windows' WARP software rasterizer.
+#
+# This lane is opt-in (`workflow_dispatch` only) and deliberately narrow.
+# What a green run proves, exactly:
+#  * The existing client binary runs. `cargo build --locked --bin lithicraft`
+#    builds it unchanged from the committed source, with no override flags
+#    (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS, CARGO_BUILD_TARGET, RUSTC_WRAPPER,
+#    RUSTC_WORKSPACE_WRAPPER and CARGO_TARGET_DIR are asserted empty) and for the
+#    runner's own MSVC triple (`rustc -vV` `host:` line must be
+#    x86_64-pc-windows-msvc), so the thing that renders is the program the
+#    project ships. It is run with `--out` and nothing else: the default mode
+#    builds the synthetic default scene, renders it offscreen at 960x540, checks
+#    its own pixels (at least 400 marker pixels in a compact patch, from the same
+#    scene data the picture came from), writes the PNG and exits 0.
+#  * The adapter that process selected is the software rasterizer. One run
+#    prints exactly one line of the form `adapter: <name> (<Backend>,
+#    <DeviceType>)` for the adapter it actually opened, and this lane requires
+#    exactly one such line in that process's stdout, byte for byte equal to
+#      adapter: Microsoft Basic Render Driver (Dx12, Cpu)
+#    That line is the whole software label. It is the adapter's own identity and
+#    device type (wgpu-hal maps DXGI_ADAPTER_FLAG_SOFTWARE to DeviceType::Cpu),
+#    not a guess from what the machine has installed: a harness scanning for
+#    `d3d10warp.dll`, a DXGI vendor number or a driver-name blacklist would be
+#    both weaker and a different claim. `Dx12` in that line is also the backend
+#    proof: this build compiles the instance with DX12 as its only backend on
+#    Windows (`src/render.rs`), so a Vulkan or Metal adapter line cannot occur,
+#    and any other line fails closed instead of being reinterpreted.
+#  * Its real synthetic pixel smoke passed: `smoke OK` is printed only after the
+#    binary's own marker assertion, and the PNG must exist on disk with a PNG
+#    signature (created fresh in this job - a stale file cannot stand in).
+#  * Nothing else. WARP is a CPU rasterizer inside a hosted VM: not hardware
+#    D3D12, not a vendor GPU driver, and not a desktop check - no window, no
+#    surface, no swapchain, no presentation, every pixel read back offscreen. It
+#    is not macOS/Metal and not Linux/Vulkan, it says nothing about stock
+#    Minecraft Bedrock rendering, assets or pixels, and it makes no server,
+#    network, identity or interoperability claim.
+#  * Diagnostics, not claims. The runner image, the native MSVC triple and the
+#    versions of the system DLLs this path loads or uses (`d3d12.dll`,
+#    `d3d12core.dll`, `d3d10warp.dll`, `dxgi.dll`) are recorded in the log and
+#    the job summary so a changed image can be explained afterwards. None of
+#    them gates anything, and the DLL inventory is never used to decide whether
+#    the run was software - only the selected adapter line is.
+#  * Locked, bounded, read-only. `--locked` on the only cargo command;
+#    `permissions: contents: read`; SHA-pinned `actions/checkout` and a pinned
+#    rustup toolchain (the fixed release 1.99.1, the same pin as ci.yml and the
+#    portability lanes; rustup verifies each artifact it downloads against the
+#    release's published hashes, and the rustup version in use is recorded); no
+#    secrets, tokens, caches or remote fixtures; the only network traffic is the
+#    pinned toolchain and the locked crates from their public sources; the job
+#    and both long steps are time-bounded.
+#  * No existing lane changes meaning. `ci.yml` (macOS) stays the required lane,
+#    `portability.yml` stays compile-only and GPU-free, and
+#    `linux-vulkan-smoke.yml` keeps its own software-Vulkan evidence. This file
+#    adds exactly one opt-in Windows software-D3D12 data point.
+#
+# This workflow has not been dispatched yet: there is no hosted Windows D3D12
+# result behind it, so it stands as an unrun, fail-closed gate until someone
+# dispatches it deliberately.
+
+name: Windows D3D12 (WARP) smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-d3d12-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.99.1"
+
+jobs:
+  warp:
+    name: offscreen smoke on the Windows software rasterizer (D3D12 WARP)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and record the native MSVC triple
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:RUNNER_ARCH -cne 'X64') {
+            Write-Host "::error::runner architecture is '$env:RUNNER_ARCH', not X64; this lane is only about the x64 MSVC build"
+            exit 1
+          }
+
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::rustup toolchain install $env:RUSTUP_TOOLCHAIN failed ($LASTEXITCODE)"
+            exit 1
+          }
+
+          $rustcVersion = & rustc --version
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($rustcVersion)) {
+            Write-Host '::error::rustc --version failed'
+            exit 1
+          }
+          Write-Host "rustc: $rustcVersion"
+          if (-not $rustcVersion.StartsWith("rustc $($env:RUSTUP_TOOLCHAIN) ", [System.StringComparison]::Ordinal)) {
+            Write-Host "::error::active compiler is '$rustcVersion', not the pinned $env:RUSTUP_TOOLCHAIN toolchain"
+            exit 1
+          }
+          & cargo --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host '::error::cargo --version failed'
+            exit 1
+          }
+
+          # Which rustup installs (and hash-verifies) the pinned toolchain, so a
+          # changed runner image is traceable afterwards.
+          $rustupVersion = @(& rustup --version)
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host '::error::rustup --version failed'
+            exit 1
+          }
+          $rustupVersion | ForEach-Object { Write-Host $_ }
+
+          # The `host:` line is the triple `cargo build` compiles for here (no
+          # --target is passed anywhere in this lane), so it is also the triple
+          # the smoke runs on. Read into a variable rather than grepped from a
+          # pipe, and require exactly one such line.
+          $verbose = & rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host '::error::rustc --version --verbose failed'
+            exit 1
+          }
+          $verbose | ForEach-Object { Write-Host $_ }
+          $hostLines = @($verbose | Where-Object { $_ -like 'host: *' })
+          if ($hostLines.Count -ne 1) {
+            Write-Host "::error::expected exactly one 'host:' line from rustc --version --verbose, found $($hostLines.Count)"
+            exit 1
+          }
+          $triple = $hostLines[0].Substring(6).Trim()
+          if ($triple -cne 'x86_64-pc-windows-msvc') {
+            Write-Host "::error::native triple is '$triple', not x86_64-pc-windows-msvc; this lane is only meaningful for the MSVC x64 build"
+            exit 1
+          }
+
+          # No overrides. The first five would build something other than what
+          # the committed source produces, which defeats the point of running
+          # the existing client binary; a redirected target directory would move
+          # the artifact the later steps run away from `target\debug`. The image
+          # sets none of these - if that ever changes, fail instead of rendering
+          # a different program.
+          foreach ($name in 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_TARGET', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_TARGET_DIR') {
+            $value = [string][System.Environment]::GetEnvironmentVariable($name)
+            if (-not [string]::IsNullOrWhiteSpace($value)) {
+              Write-Host "::error::$name is set to '$value'; this lane builds and runs the existing client from its default MSVC target and default target directory, with no overrides"
+              exit 1
+            }
+          }
+
+          @(
+            '### Toolchain',
+            '',
+            ('- native triple: `{0}` (the `host:` line of `rustc --version --verbose`)' -f $triple),
+            ('- compiler: `{0}` (pinned through `RUSTUP_TOOLCHAIN`)' -f $rustcVersion),
+            ('- rustup: `{0}`' -f $rustupVersion[0])
+          ) | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Record runner image and system DLL diagnostics
+        shell: pwsh
+        # Recorded so a changed image can be explained after the fact. Nothing
+        # here decides whether the run was software; that comes only from the
+        # adapter line the rendered process prints in the next step.
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $windows = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          $diagnostics = @(
+            ('runner.os: {0}' -f $env:RUNNER_OS),
+            ('runner.arch: {0}' -f $env:RUNNER_ARCH),
+            ('image (ImageOS): {0}' -f $env:ImageOS),
+            ('image version (ImageVersion): {0}' -f $env:ImageVersion),
+            ('os description: {0}' -f [System.Runtime.InteropServices.RuntimeInformation]::OSDescription),
+            ('os version: {0}' -f [System.Environment]::OSVersion.VersionString),
+            ('product: {0} {1}, build {2}' -f $windows.ProductName, $windows.DisplayVersion, $windows.CurrentBuild)
+          )
+          foreach ($dll in 'd3d12.dll', 'd3d12core.dll', 'd3d10warp.dll', 'dxgi.dll') {
+            $path = Join-Path -Path $env:SystemRoot -ChildPath "System32\$dll"
+            $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if ($null -eq $item) {
+              $diagnostics += "system dll: $dll absent at $path"
+            } else {
+              $diagnostics += ('system dll: {0} file {1}, product {2}' -f $dll, $item.VersionInfo.FileVersion, $item.VersionInfo.ProductVersion)
+            }
+          }
+
+          Write-Host '--- runner and system diagnostics (recorded, never a gate) ---'
+          $diagnostics | ForEach-Object { Write-Host $_ }
+          $block = @(
+            '### Runner and system diagnostics (recorded, never a gate)',
+            '',
+            '```text'
+          ) + $diagnostics + @(
+            '```',
+            '',
+            'Whether this run counts as software is decided only by the adapter line the rendered process prints (`Microsoft Basic Render Driver (Dx12, Cpu)`, i.e. DXGI software flag -> `DeviceType::Cpu`), not by this inventory.'
+          )
+          $block | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - name: Build the client binary
+        shell: pwsh
+        # Bounded separately so a cold compile cannot be mistaken for a hung
+        # software rasterizer: this step is capped at 20 minutes and the render
+        # below at 10, both inside the 30-minute job.
+        timeout-minutes: 20
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          cargo build --locked --bin lithicraft
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::cargo build --locked --bin lithicraft failed ($LASTEXITCODE)"
+            exit 1
+          }
+          $exe = Join-Path -Path (Get-Location) -ChildPath 'target\debug\lithicraft.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Write-Host "::error::cargo build did not produce $exe"
+            exit 1
+          }
+          Write-Host "built: $exe"
+
+      - name: Offscreen smoke, fail closed unless the selected adapter is WARP
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The process is judged by its exit code, its stdout and its PNG - not
+          # by whether wgpu or a driver wrote something to stderr. wgpu's own
+          # warnings are printed below for the record.
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          # The only adapter line this lane accepts, byte for byte. The client
+          # prints `adapter: <name> (<Backend>, <DeviceType>)` for the adapter it
+          # opened (`println!` in src/main.rs), so this is that process talking
+          # about itself rather than anything this workflow enumerated.
+          $expectedAdapterLine = 'adapter: Microsoft Basic Render Driver (Dx12, Cpu)'
+
+          # Whole-line, case-sensitive equality after dropping a trailing CR. No
+          # substring, regex or name-only comparison: the same name on Vulkan, as
+          # an IntegratedGpu, with another device type, with extra text around it
+          # or in different case is not this adapter.
+          function Select-ExactLine {
+            param([string[]] $Lines, [string] $Expected)
+            foreach ($line in $Lines) {
+              if ($null -eq $line) { continue }
+              $trimmed = $line.TrimEnd([char] 13)
+              if ($trimmed -ceq $Expected) { $trimmed }
+            }
+          }
+
+          # Every gate for one run of the existing client binary, returning the
+          # list of failures (empty means accepted). Kept as a function taking
+          # plain values so the same committed text can be exercised against
+          # positive and negative examples on their own, without a GPU.
+          function Test-WarpSmokeEvidence {
+            param(
+              [int] $ExitCode,
+              [string[]] $Stdout,
+              [string] $PngPath,
+              [string] $ExpectedAdapterLine
+            )
+            $failures = @()
+            if ($null -eq $Stdout) { $Stdout = @() }
+
+            if ($ExitCode -ne 0) {
+              $failures += "the client exited $ExitCode"
+            }
+
+            $adapterLines = @($Stdout | Where-Object {
+              $null -ne $_ -and $_.TrimEnd([char] 13).StartsWith('adapter: ', [System.StringComparison]::Ordinal)
+            })
+            if ($adapterLines.Count -ne 1) {
+              $failures += "expected exactly one adapter line in the client's stdout, found $($adapterLines.Count): $($adapterLines -join ' | ')"
+            }
+            $exact = @(Select-ExactLine -Lines $Stdout -Expected $ExpectedAdapterLine)
+            if ($exact.Count -ne 1) {
+              $failures += "the client's stdout has no line exactly equal to '$ExpectedAdapterLine', so the selected adapter is not the Windows software rasterizer on DX12"
+            }
+
+            # `smoke OK` is printed only after the binary's own marker assertion
+            # passes on the scene it rendered, so this line is its real
+            # synthetic pixel check - without restating the pixel threshold,
+            # which lives in src/main.rs.
+            $smoke = @(Select-ExactLine -Lines $Stdout -Expected 'smoke OK')
+            if ($smoke.Count -ne 1) {
+              $failures += "the client did not print its own 'smoke OK' line, so its synthetic pixel check did not pass"
+            }
+
+            # The picture must be on disk and be a PNG, so a run that printed the
+            # right lines but wrote nothing cannot pass.
+            if ([string]::IsNullOrWhiteSpace($PngPath) -or -not (Test-Path -LiteralPath $PngPath -PathType Leaf)) {
+              $failures += "the client did not write the render to $PngPath"
+            } else {
+              $bytes = [System.IO.File]::ReadAllBytes($PngPath)
+              $signature = [byte[]] (0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+              $isPng = $bytes.Length -gt $signature.Length
+              if ($isPng) {
+                for ($index = 0; $index -lt $signature.Length; $index++) {
+                  if ($bytes[$index] -ne $signature[$index]) { $isPng = $false; break }
+                }
+              }
+              if (-not $isPng) {
+                $failures += "$PngPath is not a PNG ($($bytes.Length) bytes), so the render did not reach the disk"
+              }
+            }
+
+            return $failures
+          }
+
+          $exe = Join-Path -Path (Get-Location) -ChildPath 'target\debug\lithicraft.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Write-Host "::error::$exe is missing; the build step must run first"
+            exit 1
+          }
+          $png = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'warp-offscreen-smoke.png'
+          $stdoutLog = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'warp-offscreen-smoke.stdout.log'
+          $stderrLog = Join-Path -Path $env:RUNNER_TEMP -ChildPath 'warp-offscreen-smoke.stderr.log'
+          # A stale file must not be able to stand in for this run's output.
+          Remove-Item -LiteralPath $png, $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
+
+          # No flags beyond `--out`: default mode, default synthetic scene,
+          # offscreen at 960x540, self-checked by the binary itself.
+          & $exe --out $png 1> $stdoutLog 2> $stderrLog
+          $exit = $LASTEXITCODE
+          $stdout = @(if (Test-Path -LiteralPath $stdoutLog) { Get-Content -LiteralPath $stdoutLog -Encoding utf8 })
+          $stderr = @(if (Test-Path -LiteralPath $stderrLog) { Get-Content -LiteralPath $stderrLog -Encoding utf8 })
+          Write-Host '--- client stdout ---'
+          $stdout | ForEach-Object { Write-Host $_ }
+          Write-Host '--- client stderr ---'
+          $stderr | ForEach-Object { Write-Host $_ }
+          Write-Host "--- client exit code: $exit ---"
+
+          $failures = @(Test-WarpSmokeEvidence -ExitCode $exit -Stdout $stdout -PngPath $png -ExpectedAdapterLine $expectedAdapterLine)
+          if ($failures.Count -gt 0) {
+            foreach ($failure in $failures) { Write-Host "::error::$failure" }
+            Write-Host '::error::the Windows D3D12 smoke failed a gate; refusing to record this as evidence'
+            exit 1
+          }
+
+          $pngBytes = (Get-Item -LiteralPath $png).Length
+          $summary = @(
+            '### Windows D3D12 offscreen smoke (software rasterizer)',
+            '',
+            ('- runner image: `windows-2025` (ImageOS `{0}`, ImageVersion `{1}`)' -f $env:ImageOS, $env:ImageVersion),
+            '- native triple: `x86_64-pc-windows-msvc`',
+            ("- selected adapter, quoted from the rendered process' own stdout: ``{0}``" -f $expectedAdapterLine),
+            '- labeled software because the selected adapter is WARP with `DeviceType::Cpu`, not because of any system inventory',
+            ("- synthetic pixel check: the client's own `smoke OK` after its marker assertion at 960x540, PNG {0} bytes" -f $pngBytes),
+            '',
+            'Software D3D12 (CPU rasterizer) on a hosted Windows VM: no hardware GPU, no window, surface or presentation, no stock Bedrock assets or pixels, no network, no identity and no interoperability claim.'
+          )
+          $summary | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          Write-Host ($summary -join [Environment]::NewLine)
