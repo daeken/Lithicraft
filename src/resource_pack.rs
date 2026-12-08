@@ -598,7 +598,11 @@ fn parse_semver_triple(text: &str) -> Result<[u16; 3], String> {
     Ok(components)
 }
 
-fn parse_pack_path(text: String, context: &str) -> Result<PackPath, PackError> {
+/// Validate one portable pack-relative path.
+///
+/// Shared with [`crate::pack_ui`], which adds a `ui/` prefix and `.json`
+/// suffix check on top of the same rules.
+pub(crate) fn parse_pack_path(text: String, context: &str) -> Result<PackPath, PackError> {
     if text.is_empty() {
         return Err(schema(format!("{context} must not be empty")));
     }
