@@ -16,12 +16,14 @@
 #    Real Metal evidence (offscreen renders, MCP frame digests and the
 #    two-controller acceptance run) comes from local Apple M4 runs recorded in
 #    project memory, not from this workflow. A green hosted run therefore says
-#    nothing about Metal rendering, stock Bedrock interoperability, networking
-#    or identity.
+#    nothing about Metal rendering, stock Bedrock interoperability or identity;
+#    for networking it covers only the loopback tool's own peer pairs.
 #  * No secrets, no tokens. `permissions: contents: read` only, and checkout
-#    keeps no credentials. No live BDS, no auth, no network service: the tests
+#    keeps no credentials. No live BDS, no auth, no external network: the tests
 #    run against in-process fixtures, fake test doubles and temporary
-#    directories.
+#    directories. One step also runs the nethernet-loopback binary, whose two
+#    peers talk over `127.0.0.1` UDP only - no routable listener, no remote
+#    peer, no server to admit anything.
 #  * Unprivileged triggers only: `push` to main, `pull_request` (never
 #    `pull_request_target`) and manual dispatch. Forked PRs get no secrets
 #    because none are configured.
@@ -153,6 +155,16 @@ jobs:
         # or credentials. The acceptance *binary* is not run here: it spawns
         # two real MCP servers that render on Metal.
         run: cargo test --locked --manifest-path tools/${{ matrix.crate }}/Cargo.toml
+
+      - name: Real localhost settings scenarios
+        if: matrix.crate == 'nethernet-loopback'
+        # Runs the binary, not just its tests: two synthetic peers per scenario
+        # over `127.0.0.1` UDP only (the tool binds `127.0.0.1:0` and never a
+        # routable address), the settings exchange and then the peer-close
+        # regression, each under the tool's own 20 s deadline inside this job's
+        # timeout. `LOOPBACK_PRINT_SDP` stays unset, so no SDP is printed. No
+        # GPU, no external fixture, no credentials, no stock Bedrock.
+        run: cargo run --locked --manifest-path tools/nethernet-loopback/Cargo.toml
 
       - name: Tests (MCP smoke, GPU-rendering tests filtered out)
         if: matrix.crate == 'lithicraft-mcp'
